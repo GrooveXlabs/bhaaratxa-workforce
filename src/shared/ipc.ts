@@ -17,6 +17,15 @@ import type { AgentActivityEvent, ExecutionMode, GuardTier, PermissionDecision }
 import type { LicenseValidationResult } from './licensing';
 import type { AgentAvatarConfig } from './roles';
 
+const IPC_INVOKE_PREFIX_RE = /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i;
+
+/** Strips Electron's `ipcMain.handle` error wrapper prefix so UI alerts surface clear messages. */
+export function formatIpcError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const cleaned = raw.replace(IPC_INVOKE_PREFIX_RE, '').trim();
+  return cleaned.length > 0 ? cleaned : 'An unexpected workspace error occurred.';
+}
+
 export const IPC_CHANNELS = {
   BOARD_GET: 'bus:boardGet',
   BOARD_UPSERT_TASK: 'bus:upsertTask',
@@ -26,6 +35,7 @@ export const IPC_CHANNELS = {
   MEMORY_READ: 'bus:memoryRead',
   WORKSPACE_GET_INFO: 'workspace:getInfo',
   WORKSPACE_PICK: 'workspace:pick',
+  WORKSPACE_INIT_GIT: 'workspace:initGit',
   SYSTEM_PREFLIGHT: 'system:preflight',
   RUNTIME_HIRE_AGENT: 'runtime:hireAgent',
   RUNTIME_REMOVE_AGENT: 'runtime:removeAgent',
@@ -266,6 +276,7 @@ export interface WindowBhaaratxaApi {
   readMemory(scope: 'company' | 'agent', agentId?: string): Promise<string>;
   getWorkspaceInfo(): Promise<WorkspaceInfo>;
   pickWorkspace(): Promise<WorkspaceInfo | null>;
+  initGitWorkspace(): Promise<WorkspaceInfo>;
   hireAgent(input: {
     agentId: string;
     displayName: string;

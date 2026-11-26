@@ -9,6 +9,7 @@ import type { WindowBhaaratxaApi } from '@shared/ipc';
 import { findRoleTemplate } from '@shared/roles';
 import { BootSplash } from './components/BootSplash';
 import { CommandCenter } from './components/CommandCenter';
+import { GitSetupActions, GitSetupNotice } from './components/GitSetupBanner';
 import { DirectSteerBar } from './components/DirectSteerBar';
 import { HireEmployeeModal } from './components/HireEmployeeModal';
 import { InspectorDrawer } from './components/InspectorDrawer';
@@ -309,6 +310,7 @@ export const App: React.FC = () => {
     roster,
     events,
     preflight,
+    workspaceInfo,
     activeNav,
     hydrated,
     activeTheme,
@@ -331,6 +333,8 @@ export const App: React.FC = () => {
     seedGuidedDemo,
     setHireModalOpen,
   } = useWorkforceStore();
+
+  const needsGitSetup = Boolean(workspaceInfo && (!workspaceInfo.isGitRepo || !workspaceInfo.hasHeadCommit));
 
   useEffect(() => {
     const api = (window as unknown as { bhaaratxa?: WindowBhaaratxaApi }).bhaaratxa;
@@ -421,15 +425,24 @@ export const App: React.FC = () => {
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: 8,
               fontSize: 12,
               color: '#FCA5A5',
             }}
           >
             <span>{boardError}</span>
-            <button type="button" className="bw-btn" onClick={clearBoardError}>
-              Dismiss
-            </button>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {needsGitSetup && <GitSetupActions />}
+              <button type="button" className="bw-btn" onClick={clearBoardError}>
+                Dismiss
+              </button>
+            </div>
           </div>
+        )}
+
+        {!boardError && activeNav !== 'tasks' && needsGitSetup && !(preflight && (!preflight.git.available || preflight.startupError)) && (
+          <GitSetupNotice compact />
         )}
 
         {lastActionNotice && (
@@ -477,10 +490,11 @@ export const App: React.FC = () => {
                         Select your Git repository, hire AI engineers ({preflight?.agy.available ? 'Local AGY CLI ready' : 'BYOK / OpenCode / AGY'}), or load a 3-agent guided team.
                       </span>
                     </div>
-                    <div style={{ display: 'flex', gap: 8 }}>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       <button type="button" className="bw-btn" onClick={() => void pickWorkspace()}>
                         Open Repo…
                       </button>
+                      {needsGitSetup && <GitSetupActions onlyInit />}
                       <button type="button" className="bw-btn" onClick={() => setHireModalOpen(true)}>
                         + Hire Employee
                       </button>

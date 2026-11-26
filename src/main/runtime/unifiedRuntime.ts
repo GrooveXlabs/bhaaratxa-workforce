@@ -491,10 +491,14 @@ export class UnifiedAgentRuntime {
 
     const gitProbe = await probeGitWorkspace(this.bus.projectRoot);
     if (!gitProbe.isGitRepo) {
-      throw new Error('Current workspace folder is not a Git repository. Use "Open Repo..." to select a Git repository.');
+      throw new Error(
+        'Current workspace folder is not a Git repository. Click "Init Git" to initialize it cleanly or "Open Repo…" to select a Git repository.',
+      );
     }
     if (!gitProbe.hasHeadCommit) {
-      throw new Error('Git repository has no commits yet. Create at least one commit so isolated branches can be created.');
+      throw new Error(
+        'Git repository has no commits yet. Click "Init Git" to create a baseline commit so isolated branches can be created.',
+      );
     }
 
     if (this.runningTasks.has(taskId)) {

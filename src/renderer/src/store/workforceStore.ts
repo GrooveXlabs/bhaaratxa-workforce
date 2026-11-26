@@ -6,22 +6,25 @@
 import { create } from 'zustand';
 import type { AgentRosterEntry, BoardDocument, ProviderId } from '@shared/busTypes';
 import type { AgentActivityEvent, GuardTier, PermissionAction, PermissionDecision } from '@shared/events';
-import type {
-  ConfiguredSecretSummary,
-  CorruptRecoveredNotice,
-  DispatchTaskInput,
-  HireAgentInput,
-  PreflightReport,
-  UpsertTaskInput,
-  WorkspaceInfo,
-  WorktreeMergeResult,
-  WindowBhaaratxaApi,
+import {
+  formatIpcError,
+  type ConfiguredSecretSummary,
+  type CorruptRecoveredNotice,
+  type DispatchTaskInput,
+  type HireAgentInput,
+  type PreflightReport,
+  type UpsertTaskInput,
+  type WorkspaceInfo,
+  type WorktreeMergeResult,
+  type WindowBhaaratxaApi,
 } from '@shared/ipc';
 import { TIER_MATRIX, type LicenseValidationResult } from '@shared/licensing';
 import type { DayNightMode } from '../studio/OfficeCanvas';
 import type { StudioThemeId } from '../studio/themes';
 
 export type WorkspaceNavTab = 'studio' | 'tasks' | 'inbox' | 'memory' | 'system';
+
+export { formatIpcError };
 
 export interface PendingApprovalCard {
   requestId: string;
@@ -67,6 +70,7 @@ export interface WorkforceStoreState {
   licenseError: string | null;
   boardError: string | null;
   lastActionNotice: string | null;
+  isInitializingGit: boolean;
 
   setActiveNav: (nav: WorkspaceNavTab) => void;
   toggleSidebar: () => void;
@@ -88,6 +92,7 @@ export interface WorkforceStoreState {
   setCorruptNotice: (notice: CorruptRecoveredNotice) => void;
 
   pickWorkspace: (bridge?: WindowBhaaratxaApi) => Promise<void>;
+  initGitWorkspace: (bridge?: WindowBhaaratxaApi) => Promise<void>;
   hireAgent: (input: HireAgentInput, bridge?: WindowBhaaratxaApi) => Promise<void>;
   removeAgent: (agentId: string, bridge?: WindowBhaaratxaApi) => Promise<void>;
   upsertTask: (input: UpsertTaskInput, bridge?: WindowBhaaratxaApi) => Promise<void>;
@@ -194,6 +199,7 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
   licenseError: null,
   boardError: null,
   lastActionNotice: null,
+  isInitializingGit: false,
 
   setActiveNav: (activeNav) => set({ activeNav }),
   toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
@@ -395,7 +401,31 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
         set({ board, roster });
       }
     } catch (err) {
-      set({ boardError: err instanceof Error ? err.message : String(err) });
+      set({ boardError: formatIpcError(err) });
+    }
+  },
+
+  initGitWorkspace: async (explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return;
+    set({ isInitializingGit: true, boardError: null, lastActionNotice: null });
+    try {
+      const info = await api.initGitWorkspace();
+      const [board, roster] = await Promise.all([api.getBoard(), api.listRoster()]);
+      set({
+        workspaceInfo: info,
+        runningTaskIds: info.runningTaskIds,
+        board,
+        roster,
+        isInitializingGit: false,
+        boardError: null,
+        lastActionNotice: `Initialized Git repository on branch "${info.defaultBranch ?? 'main'}". Agents can now run isolated task branches.`,
+      });
+    } catch (err) {
+      set({
+        isInitializingGit: false,
+        boardError: formatIpcError(err),
+      });
     }
   },
 
@@ -411,7 +441,7 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
         licenseError: null,
       }));
     } catch (err) {
-      set({ licenseError: err instanceof Error ? err.message : String(err) });
+      set({ licenseError: formatIpcError(err) });
     }
   },
 
@@ -436,7 +466,7 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
         lastActionNotice: `Removed agent "${agentId}" and freed slot cleanly.`,
       }));
     } catch (err) {
-      set({ boardError: err instanceof Error ? err.message : String(err) });
+      set({ boardError: formatIpcError(err) });
     }
   },
 
@@ -457,7 +487,7 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
       const [board, info] = await Promise.all([api.getBoard(), api.getWorkspaceInfo()]);
       set({ board, workspaceInfo: info, runningTaskIds: info.runningTaskIds });
     } catch (err) {
-      set({ boardError: err instanceof Error ? err.message : String(err) });
+      set({ boardError: formatIpcError(err) });
     }
   },
 
@@ -477,7 +507,7 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
         inspectorOpen: true,
       }));
     } catch (err) {
-      set({ boardError: err instanceof Error ? err.message : String(err) });
+      set({ boardError: formatIpcError(err) });
     }
   },
 
@@ -504,7 +534,7 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
       }
       return res;
     } catch (err) {
-      set({ boardError: err instanceof Error ? err.message : String(err) });
+      set({ boardError: formatIpcError(err) });
       return null;
     }
   },
@@ -523,7 +553,7 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
         lastActionNotice: `Discarded worktree & branch ${res.branchName}.`,
       });
     } catch (err) {
-      set({ boardError: err instanceof Error ? err.message : String(err) });
+      set({ boardError: formatIpcError(err) });
     }
   },
 
@@ -546,7 +576,7 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
         lastActionNotice: `Loaded starter team (${res.agentsCreated} hired, ${res.tasksCreated} tasks created). Click ▶ Run on BW-101 to test.`,
       });
     } catch (err) {
-      set({ boardError: err instanceof Error ? err.message : String(err) });
+      set({ boardError: formatIpcError(err) });
     }
   },
 
@@ -558,7 +588,7 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
       const [board, info] = await Promise.all([api.getBoard(), api.getWorkspaceInfo()]);
       set({ board, workspaceInfo: info, runningTaskIds: info.runningTaskIds });
     } catch (err) {
-      set({ boardError: err instanceof Error ? err.message : String(err) });
+      set({ boardError: formatIpcError(err) });
     }
   },
 
@@ -574,7 +604,7 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
           : state.workspaceInfo,
       }));
     } catch (err) {
-      set({ boardError: err instanceof Error ? err.message : String(err) });
+      set({ boardError: formatIpcError(err) });
     }
   },
 

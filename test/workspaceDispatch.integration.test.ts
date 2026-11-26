@@ -9,9 +9,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { IpcRendererEvent } from 'electron';
-import { IPC_CHANNELS } from '@shared/ipc';
+import { formatIpcError, IPC_CHANNELS } from '@shared/ipc';
 import { BHAARATXA_ROLE_TEMPLATES } from '@shared/roles';
 import { WorkspaceBus } from '../src/main/bus/workspaceBus';
+import { isUnsafeGitInitDirectory, probeGitWorkspace } from '../src/main/bus/worktreeManager';
 import type { ProviderAdapter, ProviderTurnRequest } from '../src/main/runtime/native/providers/types';
 import type { PtyHandleLike } from '../src/main/runtime/pty/openCodePtyRunner';
 import { UnifiedAgentRuntime } from '../src/main/runtime/unifiedRuntime';
@@ -327,5 +328,75 @@ describe('Workspace Switcher, Preload IPC Bridge & End-to-End Task Dispatch', ()
       IPC_CHANNELS.RUNTIME_GET_WORKTREE_DIFF,
     ]);
     expect(changedSeen).toBe(true);
+  });
+
+  it('guards unsafe system roots, initializes Git safely on subfolders, and cleans Electron IPC errors', async () => {
+    // 1. Refuse OS/home/top-level personal folders while allowing project subfolders inside Downloads
+    const home = os.homedir();
+    expect(isUnsafeGitInitDirectory(path.parse(home).root)).toMatch(/root/i);
+    expect(isUnsafeGitInitDirectory(home)).toMatch(/home/i);
+    expect(isUnsafeGitInitDirectory(path.join(home, 'Downloads'))).toMatch(/top-level user folder/i);
+    expect(isUnsafeGitInitDirectory(path.join(home, 'Desktop'))).toMatch(/top-level user folder/i);
+    expect(isUnsafeGitInitDirectory(path.join(home, 'Downloads', 'CH341SER (1)'))).toBeNull();
+
+    // 2. Initialize Git via WorkspaceController on an ordinary non-Git project subfolder
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bw-init-udata-'));
+    const plainProject = fs.mkdtempSync(path.join(os.tmpdir(), 'bw-plain-proj-'));
+    tempDirs.push(userDataDir, plainProject);
+    fs.writeFileSync(path.join(plainProject, 'driver.inf'), '; sample project file\n', 'utf8');
+
+    const keyVault = new KeyVault(userDataDir, createMockSafeStorage());
+    const workspaceEvents: Array<{ isGitRepo: boolean; hasHeadCommit: boolean }> = [];
+    const ctrl = new WorkspaceController({
+      userDataDir,
+      keyVault,
+      committerOptions: { coalesceMs: 10, maxWaitMs: 30 },
+      prewarmPty: false,
+      onWorkspaceChanged: (info) => workspaceEvents.push({ isGitRepo: info.isGitRepo, hasHeadCommit: info.hasHeadCommit }),
+    });
+    controllers.push(ctrl);
+
+    const before = await ctrl.init(plainProject);
+    expect(before.isGitRepo).toBe(false);
+    expect(before.hasHeadCommit).toBe(false);
+
+    const after = await ctrl.initializeGitRepo();
+    expect(after.isGitRepo).toBe(true);
+    expect(after.hasHeadCommit).toBe(true);
+    expect(after.defaultBranch).toBe('main');
+    expect(workspaceEvents).toHaveLength(1);
+
+    // .bhaaratxa/ must stay untracked while user files are part of the baseline commit
+    const trackedFiles = execFileSync('git', ['ls-files'], { cwd: plainProject, encoding: 'utf8' });
+    expect(trackedFiles).toContain('driver.inf');
+    expect(trackedFiles).not.toContain('.bhaaratxa');
+
+    // Re-running initializeGitRepo is safely idempotent
+    const afterRepeat = await ctrl.initializeGitRepo();
+    expect(afterRepeat.isGitRepo).toBe(true);
+    expect(afterRepeat.hasHeadCommit).toBe(true);
+    const probe = await probeGitWorkspace(plainProject);
+    expect(probe).toEqual({ isGitRepo: true, hasHeadCommit: true, defaultBranch: 'main' });
+
+    // 3. Preload bridge wiring + friendly IPC error formatting
+    const invoked: string[] = [];
+    const api = createPreloadApi({
+      invoke: async (channel) => {
+        invoked.push(channel);
+        return null;
+      },
+      on: () => undefined,
+      removeListener: () => undefined,
+    });
+    await api.initGitWorkspace();
+    expect(invoked).toEqual([IPC_CHANNELS.WORKSPACE_INIT_GIT]);
+
+    expect(
+      formatIpcError(
+        new Error(
+          "Error invoking remote method 'runtime:dispatchTask': Error: Current workspace folder is not a Git repository.",
+        ),
+      ),
+    ).toBe('Current workspace folder is not a Git repository.');
   });
 });

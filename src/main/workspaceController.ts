@@ -12,7 +12,7 @@ import type { VerifyLicenseOptions } from '@shared/licensing';
 import { writeAtomic } from './bus/atomicFs';
 import type { GitCommitterOptions } from './bus/gitCommitter';
 import { WorkspaceBus } from './bus/workspaceBus';
-import { probeGitWorkspace } from './bus/worktreeManager';
+import { initializeGitRepository, probeGitWorkspace } from './bus/worktreeManager';
 import { UnifiedAgentRuntime } from './runtime/unifiedRuntime';
 import type { KeyVault } from './security/keyVault';
 
@@ -169,6 +169,14 @@ export class WorkspaceController {
   async getWorkspaceInfo(): Promise<WorkspaceInfo> {
     const rt = await this.getRuntimeAsync();
     return this.buildWorkspaceInfo(rt);
+  }
+
+  async initializeGitRepo(): Promise<WorkspaceInfo> {
+    const rt = await this.getRuntimeAsync();
+    await initializeGitRepository(rt.bus.projectRoot);
+    const info = await this.buildWorkspaceInfo(rt);
+    this.onWorkspaceChangedCb?.(info);
+    return info;
   }
 
   private async buildWorkspaceInfo(rt: UnifiedAgentRuntime): Promise<WorkspaceInfo> {

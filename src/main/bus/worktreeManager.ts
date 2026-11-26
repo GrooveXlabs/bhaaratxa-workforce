@@ -5,6 +5,7 @@
 
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { safeResolve } from '../security/fsContainment';
 
@@ -140,6 +141,152 @@ export async function probeGitWorkspace(projectRoot: string): Promise<GitWorkspa
     hasHeadCommit: true,
     defaultBranch: branch && branch.length > 0 ? branch : null,
   };
+}
+
+const PERSONAL_ROOT_SUBFOLDERS = new Set([
+  'desktop',
+  'downloads',
+  'documents',
+  'pictures',
+  'videos',
+  'music',
+  'appdata',
+  'onedrive',
+]);
+
+function normalizeComparablePath(targetPath: string): string {
+  let resolved = path.resolve(targetPath);
+  try {
+    resolved = fs.realpathSync.native(resolved);
+  } catch {
+    // Keep path.resolve result when path does not exist yet or cannot resolve symlinks.
+  }
+  const root = path.parse(resolved).root;
+  const comparable = resolved.length > root.length ? resolved.replace(/[\\/]+$/, '') : root;
+  return process.platform === 'win32' ? comparable.toLowerCase() : comparable;
+}
+
+/**
+ * Blocks initializing a Git repository inside OS roots, home directories, or top-level
+ * user folders while allowing project subfolders inside Downloads/Desktop/Documents.
+ */
+export function isUnsafeGitInitDirectory(projectRoot: string): string | null {
+  const comparable = normalizeComparablePath(projectRoot);
+  const parsed = path.parse(comparable);
+  if (comparable === normalizeComparablePath(parsed.root)) {
+    return 'Cannot initialize a Git repository at a drive or filesystem root. Choose a project folder instead.';
+  }
+
+  const homeDir = normalizeComparablePath(os.homedir());
+  if (comparable === homeDir) {
+    return 'Cannot initialize a Git repository directly in your user home folder. Choose a project subfolder instead.';
+  }
+
+  for (const folder of PERSONAL_ROOT_SUBFOLDERS) {
+    if (comparable === normalizeComparablePath(path.join(homeDir, folder))) {
+      return 'Cannot initialize a Git repository directly in a top-level user folder (e.g. Desktop or Downloads). Open a project subfolder inside it instead.';
+    }
+  }
+
+  if (process.platform === 'win32') {
+    const systemDirs = [
+      process.env.WINDIR ?? 'C:\\Windows',
+      process.env.ProgramFiles ?? 'C:\\Program Files',
+      process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)',
+      process.env.ProgramData ?? 'C:\\ProgramData',
+    ].map(normalizeComparablePath);
+
+    const usersRoot = path.dirname(homeDir);
+    if (comparable === usersRoot) {
+      return 'Cannot initialize a Git repository inside the system Users folder.';
+    }
+
+    for (const sysDir of systemDirs) {
+      if (comparable === sysDir || comparable.startsWith(`${sysDir}\\`)) {
+        return 'Cannot initialize a Git repository inside Windows system or program directories.';
+      }
+    }
+  } else {
+    const posixBlocked = ['/etc', '/usr', '/var', '/bin', '/sbin', '/System', '/Library', '/Applications', '/home', '/Users'];
+    for (const blocked of posixBlocked) {
+      if (comparable === blocked || (blocked !== '/home' && blocked !== '/Users' && comparable.startsWith(`${blocked}/`))) {
+        return 'Cannot initialize a Git repository inside system directories.';
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Safely runs `git init -b main`, hides `.bhaaratxa/` internals via `.git/info/exclude`,
+ * and creates a baseline commit when `HEAD` is missing so worktree dispatch works immediately.
+ */
+export async function initializeGitRepository(projectRoot: string): Promise<GitWorkspaceProbe> {
+  if (!fs.existsSync(projectRoot)) {
+    throw new Error('Selected workspace directory does not exist.');
+  }
+  const stat = fs.statSync(projectRoot);
+  if (!stat.isDirectory()) {
+    throw new Error('Selected workspace path is not a directory.');
+  }
+
+  const unsafeReason = isUnsafeGitInitDirectory(projectRoot);
+  if (unsafeReason) {
+    throw new Error(unsafeReason);
+  }
+
+  let probe = await probeGitWorkspace(projectRoot);
+  if (!probe.isGitRepo) {
+    let initRes = await runGit(projectRoot, ['init', '-b', 'main']);
+    if (!initRes.ok) {
+      initRes = await runGit(projectRoot, ['init']);
+      if (initRes.ok) {
+        await runGit(projectRoot, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+      }
+    }
+    if (!initRes.ok) {
+      const detail = initRes.stderr.trim() || initRes.stdout.trim() || 'git init failed';
+      throw new Error(`Failed to initialize Git repository: ${detail}`);
+    }
+  }
+
+  await registerGitInfoExclude(projectRoot);
+  probe = await probeGitWorkspace(projectRoot);
+
+  if (!probe.hasHeadCommit) {
+    const nameRes = await runGit(projectRoot, ['config', 'user.name']);
+    if (!nameRes.ok || nameRes.stdout.trim().length === 0) {
+      await runGit(projectRoot, ['config', '--local', 'user.name', 'Bhaaratxa Workspace']);
+    }
+    const emailRes = await runGit(projectRoot, ['config', 'user.email']);
+    if (!emailRes.ok || emailRes.stdout.trim().length === 0) {
+      await runGit(projectRoot, ['config', '--local', 'user.email', 'workspace@bhaaratxa.local']);
+    }
+
+    const addRes = await runGit(projectRoot, ['add', '-A']);
+    if (!addRes.ok) {
+      throw new Error(`Failed to stage files for baseline commit: ${addRes.stderr.trim() || 'git add failed'}`);
+    }
+
+    const stagedCheck = await runGit(projectRoot, ['diff', '--cached', '--quiet']);
+    const commitArgs = stagedCheck.ok
+      ? ['commit', '--allow-empty', '-m', 'chore: initialize repository baseline']
+      : ['commit', '-m', 'chore: initialize repository baseline'];
+    const commitRes = await runGit(projectRoot, commitArgs);
+    if (!commitRes.ok) {
+      const detail = commitRes.stderr.trim() || commitRes.stdout.trim() || 'git commit failed';
+      throw new Error(`Failed to create baseline Git commit: ${detail}`);
+    }
+
+    probe = await probeGitWorkspace(projectRoot);
+  }
+
+  if (!probe.isGitRepo || !probe.hasHeadCommit) {
+    throw new Error('Git repository initialization completed without a valid HEAD commit.');
+  }
+
+  return probe;
 }
 
 /**

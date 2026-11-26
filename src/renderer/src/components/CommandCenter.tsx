@@ -25,11 +25,13 @@ export const CommandCenter: React.FC = () => {
     workspaceInfo,
     totalSessionWorkTokens,
     totalSessionUsd,
+    isInitializingGit,
     setActiveNav,
     setTheme,
     setDayNightMode,
     setHireModalOpen,
     pickWorkspace,
+    initGitWorkspace,
     toggleAutoSwarm,
   } = useWorkforceStore();
 
@@ -76,6 +78,25 @@ export const CommandCenter: React.FC = () => {
         <span className="bw-badge" style={{ color: gitBadgeColor, whiteSpace: 'nowrap' }} title={workspaceInfo?.workspaceRoot}>
           {gitBadgeLabel}
         </span>
+        {workspaceInfo && (!workspaceInfo.isGitRepo || !workspaceInfo.hasHeadCommit) && (
+          <button
+            type="button"
+            className="bw-btn"
+            disabled={isInitializingGit}
+            style={{
+              padding: '3px 8px',
+              fontSize: 11,
+              whiteSpace: 'nowrap',
+              borderColor: 'rgba(245, 158, 11, 0.55)',
+              color: '#FCD34D',
+              background: 'rgba(245, 158, 11, 0.1)',
+            }}
+            onClick={() => void initGitWorkspace()}
+            title="Initialize Git repository and baseline commit for isolated agent worktrees"
+          >
+            {isInitializingGit ? 'Initializing Git…' : !workspaceInfo.isGitRepo ? 'Init Git' : 'Init Commit'}
+          </button>
+        )}
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>

@@ -115,7 +115,7 @@ export const LeftSidebar: React.FC = () => {
                 Bhaaratxa
               </div>
               <div style={{ fontSize: 10, fontFamily: 'var(--bw-font-mono)', color: 'var(--bw-text-muted)' }}>
-                v0.1.0 · {licenseStatus.tier.toUpperCase()}
+                v0.2.1 · {licenseStatus.tier.toUpperCase()}
               </div>
             </div>
           </div>

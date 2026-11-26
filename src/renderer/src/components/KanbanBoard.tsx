@@ -6,6 +6,7 @@
 import React, { useState } from 'react';
 import type { BoardTask, TaskColumn } from '@shared/busTypes';
 import { useWorkforceStore } from '../store/workforceStore';
+import { GitSetupActions, GitSetupNotice } from './GitSetupBanner';
 
 const COLUMNS: ReadonlyArray<{ id: TaskColumn; label: string }> = [
   { id: 'backlog', label: 'Backlog' },
@@ -20,6 +21,7 @@ export const KanbanBoard: React.FC = () => {
   const {
     board,
     roster,
+    workspaceInfo,
     runningTaskIds,
     boardError,
     upsertTask,
@@ -252,6 +254,8 @@ export const KanbanBoard: React.FC = () => {
     );
   };
 
+  const needsGitSetup = Boolean(workspaceInfo && (!workspaceInfo.isGitRepo || !workspaceInfo.hasHeadCommit));
+
   return (
     <section className="bw-panel" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10, minHeight: 210 }}>
       {boardError && (
@@ -264,16 +268,22 @@ export const KanbanBoard: React.FC = () => {
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 8,
             fontSize: 12,
             color: '#FCA5A5',
           }}
         >
           <span>{boardError}</span>
-          <button type="button" className="bw-btn" onClick={clearBoardError}>
-            Dismiss
-          </button>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {needsGitSetup && <GitSetupActions />}
+            <button type="button" className="bw-btn" onClick={clearBoardError}>
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
+      {!boardError && needsGitSetup && <GitSetupNotice />}
       <form onSubmit={(e) => void handleCreate(e)} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
         <span style={{ fontSize: 12, fontWeight: 600, minWidth: 96 }}>Sprint Kanban</span>
         <input

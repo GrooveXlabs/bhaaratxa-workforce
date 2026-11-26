@@ -49,6 +49,8 @@ export function createPreloadApi(ipc: IpcRendererAdapter = ipcRenderer): WindowB
       ipc.invoke(IPC_CHANNELS.WORKSPACE_GET_INFO) as ReturnType<WindowBhaaratxaApi['getWorkspaceInfo']>,
     pickWorkspace: () =>
       ipc.invoke(IPC_CHANNELS.WORKSPACE_PICK) as ReturnType<WindowBhaaratxaApi['pickWorkspace']>,
+    initGitWorkspace: () =>
+      ipc.invoke(IPC_CHANNELS.WORKSPACE_INIT_GIT) as ReturnType<WindowBhaaratxaApi['initGitWorkspace']>,
     hireAgent: (input) => ipc.invoke(IPC_CHANNELS.RUNTIME_HIRE_AGENT, input) as ReturnType<WindowBhaaratxaApi['hireAgent']>,
     removeAgent: (agentId) => ipc.invoke(IPC_CHANNELS.RUNTIME_REMOVE_AGENT, agentId) as Promise<boolean>,
     stopAgent: (agentId) => ipc.invoke(IPC_CHANNELS.RUNTIME_STOP_AGENT, agentId) as Promise<void>,

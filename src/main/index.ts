@@ -156,6 +156,8 @@ export function registerIpcHandlers(
 
   ipc.handle(IPC_CHANNELS.WORKSPACE_GET_INFO, () => controller.getWorkspaceInfo());
 
+  ipc.handle(IPC_CHANNELS.WORKSPACE_INIT_GIT, () => controller.initializeGitRepo());
+
   ipc.handle(IPC_CHANNELS.WORKSPACE_PICK, async (event) => {
     const win = BrowserWindow.fromWebContents(event.sender) ?? BrowserWindow.getFocusedWindow();
     const dialogOpts = {
