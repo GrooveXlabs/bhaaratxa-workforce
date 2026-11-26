@@ -9,6 +9,7 @@ Proprietary & Confidential. Unauthorised copying, distribution, or reverse engin
 
 | Version | Supported |
 |---|---|
+| `0.2.x` | Yes |
 | `0.1.x` | Yes |
 
 ---

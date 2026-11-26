@@ -49,10 +49,29 @@ jobs:
           npm run audit:ci
           npm audit --omit=dev --audit-level=moderate
 
+      - name: Report Windows Authenticode signing posture
+        run: |
+          if ($env:HAS_WIN_CSC -eq 'true' -or $env:HAS_AZURE_SIGNING -eq 'true') {
+            Write-Host 'WINDOWS_SIGNING=authenticode_configured'
+          } else {
+            Write-Host 'WINDOWS_SIGNING=unsigned_preview (set WIN_CSC_LINK + WIN_CSC_KEY_PASSWORD or AZURE_* secrets to enable Authenticode signing)'
+          }
+        env:
+          HAS_WIN_CSC: ${{ secrets.WIN_CSC_LINK != '' && secrets.WIN_CSC_KEY_PASSWORD != '' }}
+          HAS_AZURE_SIGNING: ${{ secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' }}
+
       - name: Build Windows x64 NSIS installer
         run: |
           npm run build
           npx electron-builder --win --x64 --publish never
+        env:
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
 
       - name: Normalize release artifacts, SHA-256 checksums, and CycloneDX SBOM
         run: |
@@ -87,7 +106,7 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: "Bhaaratxa Workforce ${{ inputs.tag || github.ref_name }}"
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
           files: |
             release/Bhaaratxa-Workforce-Setup-*.exe
             release/Bhaaratxa-Workforce-Setup-*.exe.blockmap

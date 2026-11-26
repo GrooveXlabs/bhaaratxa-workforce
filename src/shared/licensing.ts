@@ -99,7 +99,7 @@ export interface VerifyLicenseOptions {
  * Embedded Bhaaratxa Workforce Ed25519 production verifying public key (32 bytes, base64).
  * Corresponding offline signing private key is never bundled in client artifacts.
  */
-export const DEFAULT_BHAARATXA_PUBLIC_KEY_B64 = '11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=';
+export const DEFAULT_BHAARATXA_PUBLIC_KEY_B64 = 'WqcvDPxephG6AM7Qb0mjLbrGQ7GgAVkYPAhbVNdbECc=';
 
 const textEncoder = new TextEncoder();
 

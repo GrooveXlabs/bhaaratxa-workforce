@@ -25,6 +25,12 @@ win:
       arch:
         - x64
   requestedExecutionLevel: asInvoker
+  signtoolOptions:
+    signingHashAlgorithms:
+      - sha256
+    rfc3161TimeStampServer: https://timestamp.digicert.com
+  # CI reads WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD (.pfx) automatically.
+  # To switch from .pfx to Azure Trusted Signing later, replace signtoolOptions with azureSignOptions.
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true

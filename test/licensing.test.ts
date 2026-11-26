@@ -9,13 +9,16 @@ import * as ed from '@noble/ed25519';
 import { describe, expect, it } from 'vitest';
 import {
   bytesToBase64,
+  base64ToBytes,
   canHireAnotherAgent,
+  DEFAULT_BHAARATXA_PUBLIC_KEY_B64,
   serializeLicenseSigningPayload,
   TIER_MATRIX,
   verifyLicenseEnvelope,
   type SignedLicenseEnvelope,
   type UnsignedLicensePayload,
 } from '@shared/licensing';
+import { hashCustomerEmailSha256, mintSignedLicenseEnvelope } from '../scripts/mint-license';
 
 async function issueSignedTestEnvelope(
   secretKey: Uint8Array,
@@ -146,5 +149,42 @@ describe('Phase 2 Pure-ESM @noble/ed25519 Licensing Gate', () => {
     expect(cloudLeaseStale.valid).toBe(false);
     expect(cloudLeaseStale.tier).toBe('starter');
     expect(cloudLeaseStale.reason).toBe('lease_stale');
+  });
+
+  it('embeds a rotated non-RFC8032 production Ed25519 public key and validates minted envelopes round-trip', async () => {
+    expect(DEFAULT_BHAARATXA_PUBLIC_KEY_B64).not.toBe('11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=');
+    const decoded = base64ToBytes(DEFAULT_BHAARATXA_PUBLIC_KEY_B64);
+    expect(decoded).not.toBeNull();
+    expect(decoded?.length).toBe(32);
+
+    const { secretKey, publicKey } = await ed.keygenAsync();
+    const privateKeyB64 = bytesToBase64(secretKey);
+    const publicKeyB64 = bytesToBase64(publicKey);
+    const nowMs = Date.parse('2026-11-26T00:00:00.000Z');
+
+    const minted = await mintSignedLicenseEnvelope({
+      tier: 'pro',
+      email: 'Enterprise.CISO@Example.com ',
+      privateKeyB64,
+      expectedPublicKeyB64: publicKeyB64,
+      daysValid: 365,
+      leaseDays: 14,
+      nowMs,
+    });
+
+    expect(minted.customerEmailHash).toBe(hashCustomerEmailSha256('enterprise.ciso@example.com'));
+    const verified = await verifyLicenseEnvelope(minted, { publicKeyB64, nowMs });
+    expect(verified.valid).toBe(true);
+    expect(verified.tier).toBe('pro');
+    expect(verified.capabilities.maxAgents).toBe(Number.POSITIVE_INFINITY);
+
+    await expect(
+      mintSignedLicenseEnvelope({
+        tier: 'pro',
+        email: 'user@example.com',
+        privateKeyB64,
+        expectedPublicKeyB64: DEFAULT_BHAARATXA_PUBLIC_KEY_B64,
+      }),
+    ).rejects.toThrowError(/does not match/);
   });
 });

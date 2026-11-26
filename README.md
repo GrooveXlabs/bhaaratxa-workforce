@@ -66,13 +66,28 @@ npm run dist:win
 
 ---
 
-## Release Process
+## Release & Licensing Operations
+
+### Windows Installer Releases & Authenticode Signing
 
 Tagging a semantic version on `main` triggers [release.yml](.github/workflows/release.yml) to verify all gates, package the Windows x64 NSIS installer, generate `SHA256SUMS.txt` and CycloneDX `sbom.cdx.json`, and publish the GitHub Release:
 
 ```powershell
-git tag -a v0.1.0 -m "Release v0.1.0"
-git push origin v0.1.0
+git tag -a v0.2.0 -m "Release v0.2.0"
+git push origin v0.2.0
+```
+
+Configure `WIN_CSC_LINK` + `WIN_CSC_KEY_PASSWORD` (base64 `.pfx`) or Azure Trusted Signing secrets (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`) in **Repository Settings -> Secrets and variables -> Actions** for SmartScreen-verified signed builds.
+
+### Offline License Minting (`scripts/mint-license.ts`)
+
+```powershell
+# Reads Ed25519 private key from BHAARATXA_SIGNING_KEY_B64 or external --key-file (strictly outside repo)
+npx tsx --tsconfig tsconfig.node.json scripts/mint-license.ts `
+  --tier pro `
+  --email customer@company.com `
+  --days 365 `
+  --key-file "$env:USERPROFILE\.bhaaratxa-signing\ed25519-prod-v1.private.b64"
 ```
 
 ---
