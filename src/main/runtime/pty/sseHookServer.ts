@@ -69,6 +69,7 @@ function readBoundedJsonBody(req: http.IncomingMessage, maxBytes: number): Promi
     if (contentLengthRaw !== undefined) {
       const declared = Number.parseInt(String(contentLengthRaw), 10);
       if (Number.isFinite(declared) && declared > maxBytes) {
+        req.resume();
         reject(Object.assign(new Error('Payload exceeds 1 MB limit'), { statusCode: 413 }));
         return;
       }

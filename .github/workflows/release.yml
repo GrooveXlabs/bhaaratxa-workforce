@@ -24,10 +24,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22 LTS
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -50,29 +50,46 @@ jobs:
           npm audit --omit=dev --audit-level=moderate
 
       - name: Build Windows x64 NSIS installer
-        run: npm run dist:win
-
-      - name: Generate SHA-256 checksums and CycloneDX SBOM
         run: |
-          $artifacts = Get-ChildItem release -File | Where-Object {
-            $_.Name -like 'Bhaaratxa Workforce Setup*.exe' -or $_.Name -like 'Bhaaratxa Workforce Setup*.exe.blockmap'
+          npm run build
+          npx electron-builder --win --x64 --publish never
+
+      - name: Normalize release artifacts, SHA-256 checksums, and CycloneDX SBOM
+        run: |
+          $exe = Get-ChildItem release -File | Where-Object { $_.Name -like 'Bhaaratxa Workforce Setup *.exe' } | Select-Object -First 1
+          $block = Get-ChildItem release -File | Where-Object { $_.Name -like 'Bhaaratxa Workforce Setup *.exe.blockmap' } | Select-Object -First 1
+          if (-not $exe) { throw 'NSIS installer .exe not found under release/' }
+          $normExeName = $exe.Name -replace ' ', '-'
+          $normExePath = Join-Path $exe.DirectoryName $normExeName
+          if ($exe.FullName -ne $normExePath) { Copy-Item $exe.FullName $normExePath -Force }
+          $artifacts = @($normExePath)
+          if ($block) {
+            $normBlockName = $block.Name -replace ' ', '-'
+            $normBlockPath = Join-Path $block.DirectoryName $normBlockName
+            if ($block.FullName -ne $normBlockPath) { Copy-Item $block.FullName $normBlockPath -Force }
+            $artifacts += $normBlockPath
           }
-          $sums = foreach ($file in $artifacts) {
-            $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $($file.Name)"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $sbomPath = Join-Path (Resolve-Path 'release').Path 'sbom.cdx.json'
+          $sbomText = (npm sbom --sbom-format=cyclonedx --omit=dev) -join "`n"
+          [System.IO.File]::WriteAllText($sbomPath, $sbomText, $utf8NoBom)
+          $artifacts += $sbomPath
+          $sums = foreach ($path in $artifacts) {
+            $hash = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path $path -Leaf)"
           }
-          $sums | Out-File -FilePath release/SHA256SUMS.txt -Encoding utf8
-          npm sbom --sbom-format=cyclonedx --omit=dev | Out-File -FilePath release/sbom.cdx.json -Encoding utf8
+          $sumsPath = Join-Path (Resolve-Path 'release').Path 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllLines($sumsPath, $sums, $utf8NoBom)
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: "Bhaaratxa Workforce ${{ inputs.tag || github.ref_name }}"
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
-            release/Bhaaratxa Workforce Setup *.exe
-            release/Bhaaratxa Workforce Setup *.exe.blockmap
+            release/Bhaaratxa-Workforce-Setup-*.exe
+            release/Bhaaratxa-Workforce-Setup-*.exe.blockmap
             release/SHA256SUMS.txt
             release/sbom.cdx.json

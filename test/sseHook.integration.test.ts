@@ -5,6 +5,7 @@
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -31,6 +32,54 @@ function createTempBusDir(): { dir: string; bus: WorkspaceBus } {
   execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
   const bus = new WorkspaceBus(dir, { committerOptions: { coalesceMs: 10, maxWaitMs: 30 } });
   return { dir, bus };
+}
+
+function postRawExpectStatus(
+  targetUrl: string,
+  headers: Record<string, string>,
+  body: string,
+): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    let settled = false;
+    let statusCode = 0;
+    const chunks: Buffer[] = [];
+    const finish = (status: number): void => {
+      if (settled) return;
+      settled = true;
+      resolve({ status, body: Buffer.concat(chunks).toString('utf8') });
+    };
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Length': String(Buffer.byteLength(body, 'utf8')),
+        },
+      },
+      (res) => {
+        statusCode = res.statusCode ?? 0;
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => finish(statusCode));
+        res.on('close', () => finish(statusCode));
+      },
+    );
+    // Win32 TCP stack can raise ECONNRESET on remaining body chunks after server sends 413 + Connection: close.
+    req.on('error', (err) => {
+      if (statusCode > 0) {
+        finish(statusCode);
+        return;
+      }
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    req.end(body);
+  });
 }
 
 describe('Phase 3 Mode B Loopback SSE Hooks, PTY Coalescing, Wake/Delivery Proof & Navigation Guard', () => {
@@ -97,16 +146,15 @@ describe('Phase 3 Mode B Loopback SSE Hooks, PTY Coalescing, Wake/Delivery Proof
       agentId: 'kabir',
       summary: 'A'.repeat(1_100_000),
     });
-    const oversizeRes = await fetch(srv1.hookUrl, {
-      method: 'POST',
-      headers: {
+    const oversizeRes = await postRawExpectStatus(
+      srv1.hookUrl,
+      {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${srv1.bearerToken}`,
       },
-      body: oversizeBody,
-    });
+      oversizeBody,
+    );
     expect(oversizeRes.status).toBe(413);
-    await oversizeRes.body?.cancel();
 
     // Open live GET /hooks/stream SSE connection
     const streamAbort = new AbortController();
