@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Build & distribution outputs
+dist/
+out/
+release/
+.vite/
+*.tsbuildinfo
+
+# Logs
+*.log
+
+# Environment files
+.env*
+
+# Bhaaratxa local runtime state & git worktrees
+.bhaaratxa/
+.bhaaratxa-worktrees/
+
+# Coverage, caches & local scratch
+coverage/
+.eslintcache
+*.local
+
+# OS metadata
+.DS_Store
+Thumbs.db

@@ -1,0 +1,32 @@
+# Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
+# Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
+
+appId: com.bhaaratxa.workforce
+productName: Bhaaratxa Workforce
+copyright: Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
+asar: true
+asarUnpack:
+  - "**/node_modules/node-pty/**"
+npmRebuild: false
+directories:
+  output: release
+files:
+  - out/**/*
+  - package.json
+  - "!docs/**"
+  - "!apps/**"
+  - "!test/**"
+  - "!scripts/**"
+  - "!.bhaaratxa/**"
+  - "!.bhaaratxa-worktrees/**"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  requestedExecutionLevel: asInvoker
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true

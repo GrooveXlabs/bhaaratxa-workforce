@@ -1,0 +1,78 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional existing release tag name (defaults to ref_name)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Verified Windows Installer
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Configure Git identity for isolated worktree tests
+        run: |
+          git config --global user.name "Bhaaratxa Release CI"
+          git config --global user.email "release@bhaaratxa.local"
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Run release verification gates
+        run: |
+          npm run typecheck
+          npm test
+          npm run demo
+          npm --prefix apps/web-launch run build
+          npm run audit:ci
+          npm audit --omit=dev --audit-level=moderate
+
+      - name: Build Windows x64 NSIS installer
+        run: npm run dist:win
+
+      - name: Generate SHA-256 checksums and CycloneDX SBOM
+        run: |
+          $artifacts = Get-ChildItem release -File | Where-Object {
+            $_.Name -like 'Bhaaratxa Workforce Setup*.exe' -or $_.Name -like 'Bhaaratxa Workforce Setup*.exe.blockmap'
+          }
+          $sums = foreach ($file in $artifacts) {
+            $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          $sums | Out-File -FilePath release/SHA256SUMS.txt -Encoding utf8
+          npm sbom --sbom-format=cyclonedx --omit=dev | Out-File -FilePath release/sbom.cdx.json -Encoding utf8
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "Bhaaratxa Workforce ${{ inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            release/Bhaaratxa Workforce Setup *.exe
+            release/Bhaaratxa Workforce Setup *.exe.blockmap
+            release/SHA256SUMS.txt
+            release/sbom.cdx.json

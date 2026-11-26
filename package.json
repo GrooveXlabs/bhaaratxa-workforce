@@ -1,0 +1,55 @@
+{
+  "name": "bhaaratxa-workforce",
+  "version": "0.1.0",
+  "description": "Bhaaratxa Workforce — Proprietary Commercial Desktop & Web AI Office",
+  "private": true,
+  "license": "UNLICENSED",
+  "copyright": "Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved. Proprietary & Confidential.",
+  "author": "Bhaaratxa Technologies Private Limited",
+  "homepage": "https://bhaaratxa.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/GrooveXlabs/bhaaratxa-workforce.git"
+  },
+  "type": "module",
+  "main": "./out/main/index.js",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p apps/web-launch/tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build": "electron-vite build",
+    "rebuild:electron": "electron-rebuild -f -w node-pty",
+    "demo": "tsx --tsconfig tsconfig.node.json src/main/demo/sprintSim.ts",
+    "audit:cleanroom": "tsx --tsconfig tsconfig.node.json scripts/clean-room-audit.ts",
+    "audit:ci": "tsx --tsconfig tsconfig.node.json scripts/clean-room-audit.ts --allow-missing-target",
+    "dist:win": "electron-vite build && electron-builder --win --x64"
+  },
+  "dependencies": {
+    "@noble/ed25519": "3.2.0",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "node-pty": "1.1.0",
+    "pixi.js": "8.23.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "4.6.7",
+    "zustand": "5.1.0"
+  },
+  "devDependencies": {
+    "@electron/rebuild": "4.2.1",
+    "@types/node": "26.6.10",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0",
+    "electron-vite": "6.0.0",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vite": "8.3.8",
+    "vitest": "5.1.2"
+  }
+}

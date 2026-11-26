@@ -1,0 +1,62 @@
+name: CI Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Test, Demo, Build & Security Audit (Windows x64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Configure Git identity for isolated worktree tests
+        run: |
+          git config --global user.name "Bhaaratxa CI"
+          git config --global user.email "ci@bhaaratxa.local"
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck (Main, Renderer, Web Launch)
+        run: npm run typecheck
+
+      - name: Unit & integration test suite
+        run: npm test
+
+      - name: Deterministic 5-agent sprint demo smoke
+        run: npm run demo
+
+      - name: Electron production bundle
+        run: npm run build
+
+      - name: Web launch companion bundle
+        run: npm --prefix apps/web-launch run build
+
+      - name: Proprietary manifest & leak audit
+        run: npm run audit:ci
+
+      - name: Production dependency CVE audit
+        run: npm audit --omit=dev --audit-level=moderate
