@@ -21,7 +21,7 @@ Proprietary & Confidential. Unauthorised copying, distribution, or reverse engin
 Please report suspected vulnerabilities confidentially through one of:
 
 1. GitHub **Security Advisories** (*Security -> Report a vulnerability*) on `GrooveXlabs/bhaaratxa-workforce`.
-2. Direct security contact at **security@bhaaratxa.com** with reproduction steps, impact assessment, and affected component paths.
+2. Direct security contact at **admin@bhaaratxa.com** with reproduction steps, impact assessment, and affected component paths.
 
 We acknowledge security reports within **48 hours** and prioritize fixes prior to public release advisories.
 
