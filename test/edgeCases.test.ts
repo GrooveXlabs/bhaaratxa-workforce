@@ -21,7 +21,7 @@ import { BHAARATXA_ROLE_TEMPLATES } from '@shared/roles';
 import { CircuitBreaker } from '../src/main/bus/circuitBreaker';
 import { WorkspaceBus } from '../src/main/bus/workspaceBus';
 import { WorktreeManager } from '../src/main/bus/worktreeManager';
-import { AgyRunner } from '../src/main/runtime/pty/agyRunner';
+import { AgyRunner, buildAgyScopedSettingsJson } from '../src/main/runtime/pty/agyRunner';
 import { UnifiedAgentRuntime } from '../src/main/runtime/unifiedRuntime';
 import { KeyVault } from '../src/main/security/keyVault';
 import { WorkspaceController } from '../src/main/workspaceController';
@@ -246,6 +246,103 @@ describe('Edge Cases: IPC Security Bounds, Merge Guards, AGY Framing & Concurren
     expect(res.conversationId).toBe('conv-split-1');
     expect(res.error).toBe('rate limit exceeded');
     expect(events.length).toBeGreaterThan(0);
+
+    // 3. Extracts tool_name + tool_info summaries/errors, emits result.response, passes scoped --settings,
+    //    and fails closed when AGY returns empty response + denied_actions on exit 0
+    const scopedSettings = JSON.parse(buildAgyScopedSettingsJson()) as {
+      permissions: { allow: string[]; deny: string[] };
+    };
+    expect(scopedSettings.permissions.deny).toContain('command(curl *)');
+    expect(scopedSettings.permissions.deny).toContain('write_file(.bhaaratxa/)');
+    expect(scopedSettings.permissions.allow).toContain('command(git status)');
+
+    let capturedArgs: string[] = [];
+    const richEvents: Array<{ type: string; toolName?: string; summary?: string; ok?: boolean; text?: string }> = [];
+    const richRunner = new AgyRunner({
+      bus,
+      breaker: new CircuitBreaker(),
+      emitEvent: (e) => richEvents.push(e as (typeof richEvents)[number]),
+      resolveBinaryDeps: {
+        platform: 'win32',
+        execLookup: async () => ['C:\\agy.exe'],
+        existsSync: () => true,
+      },
+      spawnProcess: (_cmd, args) => {
+        capturedArgs = args;
+        const proc = new EventEmitter() as unknown as ChildProcess;
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        Object.assign(proc, { pid: 61235, stdout, stderr, kill: () => true });
+
+        queueMicrotask(() => {
+          stdout.write(
+            '{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"git status"}}}}\n',
+          );
+          stdout.write(
+            '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.4,"tool_info":{"name":"run_command","parameters":{"CommandLine":"git status"},"output":"On branch main"}}}\n',
+          );
+          stdout.write(
+            '{"event":"step_update","step_update":{"step_index":3,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"missing.txt"},"error":{"message":"file does not exist"}}}}\n',
+          );
+          stdout.write(
+            '{"event":"result","result":{"status":"SUCCESS","response":"Audited worktree status.","denied_actions":[]}}\n',
+          );
+          stdout.end();
+          stderr.end();
+          proc.emit('close', 0);
+        });
+        return proc;
+      },
+    });
+
+    const richRes = await richRunner.runTask({
+      agentId: 'arjun',
+      taskId: 'BW-3',
+      worktreeRoot: repo,
+      prompt: 'test rich schema',
+    });
+    expect(richRes.completed).toBe(true);
+    const settingsFlagIdx = capturedArgs.indexOf('--settings');
+    expect(settingsFlagIdx).toBeGreaterThan(-1);
+    expect(capturedArgs[settingsFlagIdx + 1]).toBe(buildAgyScopedSettingsJson());
+    expect(richEvents.some((e) => e.type === 'tool.started' && e.toolName === 'run_command' && e.summary === 'git status')).toBe(true);
+    expect(richEvents.some((e) => e.type === 'tool.finished' && e.toolName === 'read_file' && e.ok === false && e.summary?.includes('file does not exist'))).toBe(true);
+    expect(richEvents.some((e) => e.type === 'agent.thought' && e.text === 'Audited worktree status.')).toBe(true);
+
+    // 4. Denied-only turn must NOT pretend SUCCESS
+    const deniedRunner = new AgyRunner({
+      bus,
+      breaker: new CircuitBreaker(),
+      emitEvent: () => undefined,
+      resolveBinaryDeps: {
+        platform: 'win32',
+        execLookup: async () => ['C:\\agy.exe'],
+        existsSync: () => true,
+      },
+      spawnProcess: () => {
+        const proc = new EventEmitter() as unknown as ChildProcess;
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        Object.assign(proc, { pid: 61236, stdout, stderr, kill: () => true });
+        queueMicrotask(() => {
+          stdout.write(
+            '{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}}\n',
+          );
+          stdout.end();
+          stderr.end();
+          proc.emit('close', 0);
+        });
+        return proc;
+      },
+    });
+    const deniedRes = await deniedRunner.runTask({
+      agentId: 'arjun',
+      taskId: 'BW-4',
+      worktreeRoot: repo,
+      prompt: 'test denied fail-closed',
+    });
+    expect(deniedRes.completed).toBe(false);
+    expect(deniedRes.error).toMatch(/permission was denied.*Bash/i);
 
     await bus.shutdown();
   });

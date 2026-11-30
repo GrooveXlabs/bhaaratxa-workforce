@@ -162,12 +162,15 @@ export const InspectorDrawer: React.FC = () => {
       aria-label="Employee Inspector Drawer"
       className="bw-panel"
       style={{
-        width: 440,
+        width: 460,
+        minHeight: 0,
+        maxHeight: '100%',
         display: 'flex',
         flexDirection: 'column',
         height: '100%',
         overflow: 'hidden',
         position: 'relative',
+        flexShrink: 0,
       }}
     >
       <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--bw-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -246,7 +249,7 @@ export const InspectorDrawer: React.FC = () => {
       <div
         ref={viewportRef}
         onScroll={handleViewportScroll}
-        style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}
+        style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}
       >
         {activeTab === 'stream' && agent.executionMode === 'opencode_pty' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -290,80 +293,9 @@ export const InspectorDrawer: React.FC = () => {
                     {tool.ok === undefined ? 'running' : tool.ok ? `ok (${tool.durationMs ?? 0}ms)` : 'error'}
                   </span>
                 </div>
-                <div style={{ color: 'var(--bw-text-muted)', marginTop: 4 }}>{tool.summary}</div>
+                <div style={{ color: 'var(--bw-text-muted)', marginTop: 4, overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' }}>{tool.summary}</div>
               </div>
             ))}
-            {agentTasks.some((t) => t.column !== 'done') && agent.executionMode !== 'demo_scripted' && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const openTasks = agentTasks.filter((t) => t.column !== 'done');
-                  const target =
-                    openTasks.find((t) => t.id === steerTaskId) ??
-                    openTasks.find((t) => t.column === 'review' || t.column === 'blocked') ??
-                    openTasks[0];
-                  const prompt = followUpDraft.trim();
-                  if (!target || !prompt) return;
-                  setFollowUpDraft('');
-                  void dispatchTask({
-                    taskId: target.id,
-                    agentId: agent.agentId,
-                    promptOverride: prompt,
-                  });
-                }}
-                style={{
-                  marginTop: 'auto',
-                  paddingTop: 10,
-                  borderTop: '1px solid var(--bw-border)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: 'var(--bw-text-muted)' }}>
-                  <span>Follow-Up / Steer Prompt (reuses task worktree &amp; diff)</span>
-                  <select
-                    aria-label="Target task for follow-up"
-                    className="bw-select"
-                    style={{ width: 120, padding: '2px 6px', fontSize: 11 }}
-                    value={
-                      agentTasks.some((t) => t.column !== 'done' && t.id === steerTaskId)
-                        ? steerTaskId
-                        : (agentTasks.find((t) => t.column !== 'done' && (t.column === 'review' || t.column === 'blocked'))?.id ??
-                            agentTasks.find((t) => t.column !== 'done')?.id ??
-                            '')
-                    }
-                    onChange={(e) => setSteerTaskId(e.target.value)}
-                  >
-                    {agentTasks
-                      .filter((t) => t.column !== 'done')
-                      .map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.id}
-                        </option>
-                      ))}
-                  </select>
-                </div>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <input
-                    className="bw-input"
-                    placeholder="Steer next turn or ask for a fix..."
-                    value={followUpDraft}
-                    onChange={(e) => setFollowUpDraft(e.target.value)}
-                  />
-                  <button
-                    type="submit"
-                    className="bw-btn bw-btn-primary"
-                    disabled={
-                      !followUpDraft.trim() ||
-                      agentTasks.some((t) => runningTaskIds.includes(t.id))
-                    }
-                  >
-                    Send
-                  </button>
-                </div>
-              </form>
-            )}
           </>
         )}
 
@@ -526,6 +458,81 @@ export const InspectorDrawer: React.FC = () => {
         {activeTab === 'memory' && <MemoryViewer agentId={agent.agentId} />}
       </div>
 
+      {activeTab === 'stream' && agent.executionMode !== 'opencode_pty' && agent.executionMode !== 'demo_scripted' && agentTasks.some((t) => t.column !== 'done') && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const openTasks = agentTasks.filter((t) => t.column !== 'done');
+            const target =
+              openTasks.find((t) => t.id === steerTaskId) ??
+              openTasks.find((t) => t.column === 'review' || t.column === 'blocked') ??
+              openTasks[0];
+            const prompt = followUpDraft.trim();
+            if (!target || !prompt) return;
+            setFollowUpDraft('');
+            void dispatchTask({
+              taskId: target.id,
+              agentId: agent.agentId,
+              promptOverride: prompt,
+            });
+          }}
+          style={{
+            flexShrink: 0,
+            padding: '10px 14px',
+            borderTop: '1px solid var(--bw-border)',
+            background: '#0D0E12',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: 'var(--bw-text-muted)' }}>
+            <span>Follow-Up / Steer Prompt (reuses task worktree &amp; diff)</span>
+            <select
+              aria-label="Target task for follow-up"
+              className="bw-select"
+              style={{ width: 120, padding: '2px 6px', fontSize: 11 }}
+              value={
+                agentTasks.some((t) => t.column !== 'done' && t.id === steerTaskId)
+                  ? steerTaskId
+                  : (agentTasks.find((t) => t.column !== 'done' && (t.column === 'review' || t.column === 'blocked'))?.id ??
+                      agentTasks.find((t) => t.column !== 'done')?.id ??
+                      '')
+              }
+              onChange={(e) => setSteerTaskId(e.target.value)}
+            >
+              {agentTasks
+                .filter((t) => t.column !== 'done')
+                .map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.id}
+                  </option>
+                ))}
+            </select>
+          </div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <input
+              className="bw-input"
+              style={{ flex: 1, minWidth: 0 }}
+              placeholder="Steer next turn or ask for a fix..."
+              value={followUpDraft}
+              onChange={(e) => setFollowUpDraft(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="bw-btn bw-btn-primary"
+              style={{ flexShrink: 0 }}
+              disabled={
+                !followUpDraft.trim() ||
+                agentTasks.some((t) => runningTaskIds.includes(t.id))
+              }
+            >
+              Send
+            </button>
+          </div>
+        </form>
+      )}
+
       {scrollLocked && activeTab === 'stream' && (
         <button
           type="button"
@@ -533,7 +540,7 @@ export const InspectorDrawer: React.FC = () => {
           onClick={jumpToLive}
           style={{
             position: 'absolute',
-            bottom: 14,
+            bottom: 76,
             right: 16,
             boxShadow: '0 4px 16px rgba(0,0,0,0.6)',
           }}

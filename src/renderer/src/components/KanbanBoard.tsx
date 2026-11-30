@@ -92,6 +92,11 @@ export const KanbanBoard: React.FC = () => {
     const assignee = roster.find((r) => r.agentId === task.assigneeId);
     const isRunning = runningTaskIds.includes(task.id);
     const openQuestion = task.humanQuestion && !task.humanQuestion.resolvedAt ? task.humanQuestion : null;
+    const unmetDeps = task.dependsOn.filter((depId) => {
+      const dep = board.tasks.find((t) => t.id === depId);
+      return !dep || dep.column !== 'done';
+    });
+    const isBlockedByDep = unmetDeps.length > 0;
 
     return (
       <div
@@ -129,8 +134,16 @@ export const KanbanBoard: React.FC = () => {
         )}
 
         {task.dependsOn.length > 0 && (
-          <div style={{ fontSize: 10, fontFamily: 'var(--bw-font-mono)', color: 'var(--bw-warn)' }}>
-            Blocked by: {task.dependsOn.join(', ')}
+          <div
+            style={{
+              fontSize: 10,
+              fontFamily: 'var(--bw-font-mono)',
+              color: isBlockedByDep ? 'var(--bw-warn)' : '#34D399',
+            }}
+          >
+            {isBlockedByDep
+              ? `Waiting on: ${unmetDeps.join(', ')}`
+              : `Dependencies met: ${task.dependsOn.join(', ')}`}
           </div>
         )}
 
@@ -179,7 +192,17 @@ export const KanbanBoard: React.FC = () => {
             <button
               type="button"
               className="bw-btn bw-btn-primary"
-              style={{ padding: '3px 8px', fontSize: 11 }}
+              disabled={isBlockedByDep}
+              title={
+                isBlockedByDep
+                  ? `Blocked until ${unmetDeps.join(', ')} reaches Done`
+                  : 'Dispatch task into isolated worktree'
+              }
+              style={{
+                padding: '3px 8px',
+                fontSize: 11,
+                ...(isBlockedByDep ? { opacity: 0.42, cursor: 'not-allowed' } : {}),
+              }}
               onClick={() => void dispatchTask({ taskId: task.id })}
             >
               {task.worktreeBranch ? '▶ Re-run' : '▶ Run'}

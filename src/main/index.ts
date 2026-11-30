@@ -286,13 +286,25 @@ function installStrictCspHeaders(): void {
   });
 }
 
+function resolveWindowIconPath(): string | undefined {
+  const moduleDir = typeof __dirname === 'string' ? __dirname : path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.join(process.resourcesPath ?? '', 'icon.ico'),
+    path.resolve(moduleDir, '../../build/icon.ico'),
+    path.resolve(moduleDir, '../../build/icon.png'),
+  ];
+  return candidates.find((p) => p.length > 0 && fs.existsSync(p));
+}
+
 function createMainWindow(preloadPath: string, entryHtmlPath: string, devServerUrl?: string): BrowserWindow {
+  const iconPath = resolveWindowIconPath();
   const win = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 1024,
     minHeight: 700,
     backgroundColor: '#0A0A0A',
+    ...(iconPath ? { icon: iconPath } : {}),
     show: false,
     webPreferences: {
       preload: preloadPath,

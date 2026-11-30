@@ -17,9 +17,14 @@ files:
   - "!apps/**"
   - "!test/**"
   - "!scripts/**"
+  - "!build/**"
   - "!.bhaaratxa/**"
   - "!.bhaaratxa-worktrees/**"
+extraResources:
+  - from: build/icon.ico
+    to: icon.ico
 win:
+  icon: build/icon.ico
   target:
     - target: nsis
       arch:
@@ -36,3 +41,5 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico

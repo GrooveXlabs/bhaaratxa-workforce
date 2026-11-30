@@ -220,15 +220,26 @@ export const SystemPreflightView: React.FC = () => {
                 fontSize: 12,
               }}
             >
-              <div>
+              <div style={{ minWidth: 0, flex: '1 1 0%' }}>
                 <div style={{ fontWeight: 500 }}>{row.label}</div>
-                <div style={{ fontSize: 11, fontFamily: 'var(--bw-font-mono)', color: 'var(--bw-text-muted)', marginTop: 2 }}>
+                <div
+                  style={{
+                    fontSize: 11,
+                    fontFamily: 'var(--bw-font-mono)',
+                    color: 'var(--bw-text-muted)',
+                    marginTop: 2,
+                    overflowWrap: 'anywhere',
+                    wordBreak: 'break-word',
+                  }}
+                >
                   {row.status.path ?? row.status.detail}
                 </div>
               </div>
               <span
                 className="bw-badge"
                 style={{
+                  flexShrink: 0,
+                  whiteSpace: 'nowrap',
                   color: row.status.available ? '#34D399' : '#FCD34D',
                   borderColor: row.status.available ? 'rgba(16,185,129,0.4)' : 'rgba(245,158,11,0.4)',
                 }}
@@ -247,16 +258,17 @@ export const SystemPreflightView: React.FC = () => {
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
+              gap: 12,
               fontSize: 12,
             }}
           >
-            <div>
+            <div style={{ minWidth: 0, flex: '1 1 0%' }}>
               <div style={{ fontWeight: 500 }}>OS Encrypted Key Vault (safeStorage) &amp; Commercial Tier</div>
-              <div style={{ fontSize: 11, fontFamily: 'var(--bw-font-mono)', color: 'var(--bw-text-muted)', marginTop: 2 }}>
+              <div style={{ fontSize: 11, fontFamily: 'var(--bw-font-mono)', color: 'var(--bw-text-muted)', marginTop: 2, overflowWrap: 'anywhere' }}>
                 {configuredSecrets.length} provider key(s) saved · Tier {licenseStatus.tier.toUpperCase()} · Session {totalSessionWorkTokens.toLocaleString()} tok (${totalSessionUsd.toFixed(4)})
               </div>
             </div>
-            <span className="bw-badge" style={{ color: preflight?.safeStorageAvailable ? '#34D399' : '#FCD34D' }}>
+            <span className="bw-badge" style={{ flexShrink: 0, whiteSpace: 'nowrap', color: preflight?.safeStorageAvailable ? '#34D399' : '#FCD34D' }}>
               {preflight?.safeStorageAvailable ? 'DPAPI ACTIVE' : 'FALLBACK'}
             </span>
           </div>

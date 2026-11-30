@@ -39,6 +39,16 @@ export interface AgyRunnerOptions {
   spawnProcess?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
 }
 
+interface AgyStepToolInfo {
+  name?: string;
+  parameters?: Record<string, unknown>;
+  output?: string;
+  error?: {
+    type?: string;
+    message?: string;
+  };
+}
+
 interface AgyStreamJsonLine {
   event?: string;
   conversation_id?: string;
@@ -52,6 +62,8 @@ interface AgyStreamJsonLine {
     step_index?: number;
     state?: string;
     step_type?: string;
+    tool_name?: string;
+    tool_info?: AgyStepToolInfo;
     text_delta?: string;
     summary?: string;
     duration_seconds?: number;
@@ -68,6 +80,7 @@ interface AgyStreamJsonLine {
     status?: string;
     response?: string;
     error?: string;
+    denied_actions?: Array<{ action?: string; display_name?: string }>;
     duration_seconds?: number;
     num_turns?: number;
     finished_reason?: string;
@@ -79,6 +92,118 @@ interface AgyStreamJsonLine {
       total_tokens?: number;
     };
   };
+}
+
+/**
+ * Generates session-only scoped Antigravity CLI permission settings JSON for isolated per-task
+ * worktrees: denies destructive/network commands and internal metadata edits while allowing
+ * safe repository inspection, git read commands, and project test/build verification.
+ */
+export function buildAgyScopedSettingsJson(): string {
+  return JSON.stringify({
+    permissions: {
+      deny: [
+        'command(rm -rf *)',
+        'command(del /s *)',
+        'command(rd /s *)',
+        'command(Remove-Item *)',
+        'command(format *)',
+        'command(curl *)',
+        'command(wget *)',
+        'command(Invoke-WebRequest *)',
+        'command(Invoke-RestMethod *)',
+        'command(sudo *)',
+        'command(powershell -EncodedCommand *)',
+        'command(pwsh -EncodedCommand *)',
+        'write_file(.git/)',
+        'write_file(.bhaaratxa/)',
+      ],
+      allow: [
+        'command(git status)',
+        'command(git status *)',
+        'command(git diff)',
+        'command(git diff *)',
+        'command(git log *)',
+        'command(git ls-files)',
+        'command(git ls-files *)',
+        'command(git show *)',
+        'command(git rev-parse *)',
+        'command(dir)',
+        'command(dir *)',
+        'command(ls)',
+        'command(ls *)',
+        'command(find *)',
+        'command(grep *)',
+        'command(rg *)',
+        'command(wc *)',
+        'command(cat *)',
+        'command(head *)',
+        'command(tail *)',
+        'command(type *)',
+        'command(tree)',
+        'command(tree *)',
+        'command(node *)',
+        'command(npm test)',
+        'command(npm test *)',
+        'command(npm run *)',
+        'command(npx tsc *)',
+        'command(npx vitest *)',
+        'command(npx eslint *)',
+        'command(npx tsx *)',
+        'command(pytest *)',
+        'command(python -m pytest *)',
+        'command(python -m unittest *)',
+        'command(cargo test *)',
+        'command(cargo check *)',
+        'command(go test *)',
+        'read_file(*)',
+        'list_dir(*)',
+        'find_by_name(*)',
+        'grep_search(*)',
+        'view_file(*)',
+      ],
+    },
+  });
+}
+
+function truncateText(text: string, maxLen: number): string {
+  const singleLine = text.replace(/\s+/g, ' ').trim();
+  return singleLine.length > maxLen ? `${singleLine.slice(0, maxLen - 1)}…` : singleLine;
+}
+
+function extractToolTargetSummary(toolInfo?: AgyStepToolInfo): string | null {
+  const params = toolInfo?.parameters;
+  if (!params) return null;
+  for (const key of ['CommandLine', 'Path', 'TargetFile', 'DirectoryPath', 'SearchPath', 'Query', 'Url', 'path', 'command']) {
+    const val = params[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return truncateText(val, 140);
+    }
+  }
+  return null;
+}
+
+function formatAgyToolSummary(
+  toolName: string,
+  step: NonNullable<AgyStreamJsonLine['step_update']>,
+): string {
+  const paramSummary = extractToolTargetSummary(step.tool_info);
+  const rawSummary = step.summary?.trim();
+  const base = paramSummary ?? (rawSummary && rawSummary !== 'tool' ? rawSummary : null) ?? step.text_delta?.trim() ?? toolName;
+
+  if (step.state === 'ERROR') {
+    const errMsg = step.tool_info?.error?.message?.trim();
+    if (errMsg) {
+      return truncateText(`${base} — ${errMsg}`, 220);
+    }
+  }
+  if (step.state === 'DONE') {
+    const out = step.tool_info?.output?.trim();
+    if (out && out.length <= 80 && !base.includes(out)) {
+      return truncateText(`${base} (${out})`, 200);
+    }
+  }
+  return truncateText(base, 180);
 }
 
 function killProcessTree(child: ChildProcess): void {
@@ -164,6 +289,8 @@ export class AgyRunner {
       'stream-json',
       '--mode',
       'accept-edits',
+      '--settings',
+      buildAgyScopedSettingsJson(),
       '--disable-slash-commands',
       '--print-timeout',
       `${timeoutSeconds}s`,
@@ -214,12 +341,14 @@ export class AgyRunner {
       let resultError: string | null = null;
       let haltedByBreaker = false;
       let fileOrToolSuccessCount = 0;
+      let lastEmittedThought = '';
       const openTools = new Map<number, { callId: string; toolName: string; summary: string; startedMs: number }>();
 
       const flushThoughtBuffer = (streaming = false): void => {
         const text = thoughtDeltaBuf.trim();
         thoughtDeltaBuf = '';
         if (!text) return;
+        lastEmittedThought = text;
         this.emitEvent({
           type: 'agent.thought',
           ts: new Date().toISOString(),
@@ -301,15 +430,16 @@ export class AgyRunner {
 
           flushThoughtBuffer(true);
           const callId = `agy_${params.taskId}_${stepIdx}`;
-          const summary = step.summary ?? step.text_delta ?? stepType;
+          const toolName = step.tool_name ?? step.tool_info?.name ?? stepType;
+          const summary = formatAgyToolSummary(toolName, step);
           if (step.state === 'ACTIVE' && !openTools.has(stepIdx)) {
-            openTools.set(stepIdx, { callId, toolName: stepType, summary, startedMs: Date.now() });
+            openTools.set(stepIdx, { callId, toolName, summary, startedMs: Date.now() });
             this.emitEvent({
               type: 'tool.started',
               ts: new Date().toISOString(),
               agentId: params.agentId,
               callId,
-              toolName: stepType,
+              toolName,
               summary,
             });
           } else if (step.state === 'DONE' || step.state === 'ERROR') {
@@ -320,7 +450,7 @@ export class AgyRunner {
                 ts: new Date().toISOString(),
                 agentId: params.agentId,
                 callId,
-                toolName: stepType,
+                toolName,
                 summary,
               });
             }
@@ -340,10 +470,10 @@ export class AgyRunner {
               ts: new Date().toISOString(),
               agentId: params.agentId,
               callId,
-              toolName: started?.toolName ?? stepType,
+              toolName: started?.toolName ?? toolName,
               ok,
               durationMs,
-              summary: started?.summary ?? summary,
+              summary: step.state === 'ERROR' || step.tool_info?.output ? summary : (started?.summary ?? summary),
             });
           }
           return;
@@ -356,6 +486,28 @@ export class AgyRunner {
           resultStatus = res.status ?? null;
           finalResponse = res.response ?? '';
           resultError = res.error ?? null;
+
+          const trimmedResp = finalResponse.trim();
+          if (trimmedResp && trimmedResp !== lastEmittedThought) {
+            lastEmittedThought = trimmedResp;
+            this.emitEvent({
+              type: 'agent.thought',
+              ts: new Date().toISOString(),
+              agentId: params.agentId,
+              text: trimmedResp,
+              streaming: false,
+            });
+          }
+
+          if (res.denied_actions && res.denied_actions.length > 0) {
+            const deniedNames = res.denied_actions
+              .map((d) => d.display_name || d.action || 'tool')
+              .join(', ');
+            if (resultStatus === 'SUCCESS' && !trimmedResp && fileOrToolSuccessCount === 0) {
+              resultStatus = 'ERROR';
+              resultError = `AGY headless run made no progress because permission was denied for: ${deniedNames}.`;
+            }
+          }
 
           if (res.usage) {
             const inputTokens = res.usage.input_tokens ?? 0;

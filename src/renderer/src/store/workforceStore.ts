@@ -334,7 +334,14 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
         case 'tool.finished': {
           const s = ensureStream(event.agentId);
           s.toolHistory = s.toolHistory.map((item) =>
-            item.callId === event.callId ? { ...item, ok: event.ok, durationMs: event.durationMs } : item,
+            item.callId === event.callId
+              ? {
+                  ...item,
+                  ok: event.ok,
+                  durationMs: event.durationMs,
+                  summary: event.summary && event.summary.length > item.summary.length ? event.summary : item.summary,
+                }
+              : item,
           );
           nextStreams[event.agentId] = s;
           break;
