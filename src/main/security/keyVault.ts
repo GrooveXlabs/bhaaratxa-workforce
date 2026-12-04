@@ -37,6 +37,7 @@ const KNOWN_PROVIDERS: readonly ProviderId[] = [
   'anthropic',
   'openrouter',
   'groq',
+  'airouter',
   'ollama',
 ];
 

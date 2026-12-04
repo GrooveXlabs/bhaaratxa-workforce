@@ -13,6 +13,7 @@ import { writeAtomic } from './bus/atomicFs';
 import type { GitCommitterOptions } from './bus/gitCommitter';
 import { WorkspaceBus } from './bus/workspaceBus';
 import { initializeGitRepository, probeGitWorkspace } from './bus/worktreeManager';
+import { resolveProviderApiKeyFromEnv } from './runtime/native/nativeApiRunner';
 import { UnifiedAgentRuntime } from './runtime/unifiedRuntime';
 import type { KeyVault } from './security/keyVault';
 
@@ -219,6 +220,7 @@ export class WorkspaceController {
       const runtime = new UnifiedAgentRuntime({
         bus,
         keyVault: this.keyVault,
+        resolveApiKey: (providerId) => resolveProviderApiKeyFromEnv(providerId),
         verifyLicenseOptions: this.verifyLicenseOptions,
         probeTerminal: this.probeTerminalCb,
       });

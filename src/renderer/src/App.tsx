@@ -37,7 +37,7 @@ const SettingsVaultModal: React.FC = () => {
     applyLicenseEnvelope,
   } = useWorkforceStore();
 
-  const [provider, setProvider] = useState<ProviderId>('gemini');
+  const [provider, setProvider] = useState<ProviderId>('airouter');
   const [apiKey, setApiKey] = useState('');
   const [licenseInput, setLicenseInput] = useState('');
 
@@ -61,6 +61,7 @@ const SettingsVaultModal: React.FC = () => {
           <div style={{ fontSize: 12, fontWeight: 600 }}>Write-Only Electron safeStorage API Keys</div>
           <div style={{ display: 'flex', gap: 8 }}>
             <select className="bw-select" style={{ width: 150 }} value={provider} onChange={(e) => setProvider(e.target.value as ProviderId)}>
+              <option value="airouter">AiRouter</option>
               <option value="gemini">Gemini</option>
               <option value="openai">OpenAI</option>
               <option value="anthropic">Anthropic</option>
@@ -267,7 +268,7 @@ const StudioActiveSprintStrip: React.FC = () => {
                   </button>
                 )
               )}
-              {!isRunning && (task.column === 'review' || task.column === 'blocked') && task.worktreeBranch && (
+              {!isRunning && task.column === 'review' && task.worktreeBranch && (
                 <button
                   type="button"
                   className="bw-btn"

@@ -35,6 +35,30 @@ export interface NativeRunResult {
 
 const DEFAULT_MAX_TURNS = 24;
 
+export const PROVIDER_ENV_KEY_NAMES: Record<ProviderId, readonly string[]> = {
+  gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+  openai: ['OPENAI_API_KEY'],
+  anthropic: ['ANTHROPIC_API_KEY'],
+  openrouter: ['OPENROUTER_API_KEY'],
+  groq: ['GROQ_API_KEY'],
+  airouter: ['AIROUTER_API_KEY'],
+  ollama: [],
+};
+
+/** Resolves a provider API key from environment variables without mutating or logging secrets. */
+export function resolveProviderApiKeyFromEnv(
+  providerId: ProviderId,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  for (const name of PROVIDER_ENV_KEY_NAMES[providerId]) {
+    const raw = env[name]?.trim();
+    if (raw && raw.length > 0) {
+      return raw;
+    }
+  }
+  return null;
+}
+
 function estimateUsdCost(provider: ProviderId, inputTokens: number, outputTokens: number, cacheReadTokens: number): number {
   if (provider === 'ollama') {
     return 0;
@@ -56,6 +80,7 @@ export class NativeApiRunner {
   private readonly approvalGate: ApprovalGate;
   private readonly adapters: Map<ProviderId, ProviderAdapter>;
   private readonly keyVault?: KeyVault;
+  private readonly resolveApiKey?: (providerId: ProviderId) => Promise<string | null> | string | null;
   private readonly emitEvent: (event: AgentActivityEvent) => void;
 
   constructor(deps: {
@@ -64,6 +89,7 @@ export class NativeApiRunner {
     approvalGate: ApprovalGate;
     adapters: Map<ProviderId, ProviderAdapter>;
     keyVault?: KeyVault;
+    resolveApiKey?: (providerId: ProviderId) => Promise<string | null> | string | null;
     emitEvent: (event: AgentActivityEvent) => void;
   }) {
     this.bus = deps.bus;
@@ -71,6 +97,7 @@ export class NativeApiRunner {
     this.approvalGate = deps.approvalGate;
     this.adapters = deps.adapters;
     this.keyVault = deps.keyVault;
+    this.resolveApiKey = deps.resolveApiKey;
     this.emitEvent = deps.emitEvent;
   }
 
@@ -113,7 +140,9 @@ export class NativeApiRunner {
           };
         }
 
-        const apiKey = this.keyVault ? await this.keyVault.getDecryptedProviderKey(providerId) : null;
+        const apiKey =
+          (this.keyVault ? await this.keyVault.getDecryptedProviderKey(providerId) : null) ??
+          (this.resolveApiKey ? await this.resolveApiKey(providerId) : null);
         let assistantText = '';
         const pendingToolCalls: Array<{ id: string; name: string; argumentsJson: string }> = [];
         let turnIn = 0;

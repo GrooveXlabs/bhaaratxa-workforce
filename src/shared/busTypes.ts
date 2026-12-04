@@ -110,6 +110,7 @@ export const ProviderIdSchema = z.enum([
   'anthropic',
   'openrouter',
   'groq',
+  'airouter',
   'ollama',
 ]);
 export type ProviderId = z.infer<typeof ProviderIdSchema>;

@@ -205,7 +205,7 @@ export const HireAgentInputSchema = z.object({
   displayName: z.string().min(1).max(64),
   roleId: z.string().min(1).max(64),
   executionMode: z.enum(['native_byok', 'opencode_pty', 'agy_cli', 'demo_scripted']),
-  provider: z.enum(['gemini', 'openai', 'anthropic', 'openrouter', 'groq', 'ollama']).optional(),
+  provider: z.enum(['gemini', 'openai', 'anthropic', 'openrouter', 'groq', 'airouter', 'ollama']).optional(),
   model: z.string().min(1).max(128).optional(),
   avatar: z.object({
     skinTone: z.string().min(4).max(16),
@@ -231,7 +231,7 @@ export const UpsertTaskInputSchema = z.object({
 export type UpsertTaskInput = z.infer<typeof UpsertTaskInputSchema>;
 
 export const SetSecretKeyInputSchema = z.object({
-  provider: z.enum(['gemini', 'openai', 'anthropic', 'openrouter', 'groq', 'ollama']),
+  provider: z.enum(['gemini', 'openai', 'anthropic', 'openrouter', 'groq', 'airouter', 'ollama']),
   apiKey: z.string().min(1).max(512),
 });
 export type SetSecretKeyInput = z.infer<typeof SetSecretKeyInputSchema>;

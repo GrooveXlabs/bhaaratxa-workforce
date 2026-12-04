@@ -11,15 +11,21 @@ import {
   type ProviderTurnRequest,
 } from './types';
 
-export type OpenAiCompatProviderId = 'openai' | 'openrouter' | 'groq';
+export type OpenAiCompatProviderId = 'openai' | 'openrouter' | 'groq' | 'airouter';
 
 const DEFAULT_BASE_URLS: Record<OpenAiCompatProviderId, string> = {
   openai: 'https://api.openai.com/v1/chat/completions',
   openrouter: 'https://openrouter.ai/api/v1/chat/completions',
   groq: 'https://api.groq.com/openai/v1/chat/completions',
+  airouter: 'https://api.airouter.in/v1/chat/completions',
 };
 
-const ALLOWED_CLOUD_HOSTS = new Set(['api.openai.com', 'openrouter.ai', 'api.groq.com']);
+const ALLOWED_CLOUD_HOSTS = new Set([
+  'api.openai.com',
+  'openrouter.ai',
+  'api.groq.com',
+  'api.airouter.in',
+]);
 
 export interface OpenAiCompatAdapterOptions {
   endpointUrl?: string;
@@ -28,7 +34,7 @@ export interface OpenAiCompatAdapterOptions {
 }
 
 /**
- * Streaming adapter for OpenAI, OpenRouter, and Groq `/v1/chat/completions` endpoints
+ * Streaming adapter for OpenAI, OpenRouter, Groq, and AiRouter `/v1/chat/completions` endpoints
  * with strict HTTPS host allowlisting and incremental tool-call delta reassembly.
  */
 export class OpenAiCompatProviderAdapter implements ProviderAdapter {
@@ -147,11 +153,12 @@ export class OpenAiCompatProviderAdapter implements ProviderAdapter {
       }
 
       const rawFinish = choice?.finish_reason;
-      const emittedCalls = rawFinish === 'tool_calls' && pendingCalls.size > 0
-        ? [...pendingCalls.entries()]
-            .sort(([a], [b]) => a - b)
-            .map(([, v]) => ({ id: v.id, name: v.name, argumentsJson: v.args || '{}' }))
-        : undefined;
+      const emittedCalls =
+        (rawFinish === 'tool_calls' || rawFinish === 'stop') && pendingCalls.size > 0
+          ? [...pendingCalls.entries()]
+              .sort(([a], [b]) => a - b)
+              .map(([, v]) => ({ id: v.id, name: v.name, argumentsJson: v.args || '{}' }))
+          : undefined;
 
       if (emittedCalls) {
         pendingCalls.clear();
@@ -166,7 +173,7 @@ export class OpenAiCompatProviderAdapter implements ProviderAdapter {
         : undefined;
 
       const finishReason =
-        rawFinish === 'tool_calls'
+        emittedCalls
           ? 'tool_calls'
           : rawFinish === 'length'
             ? 'length'
@@ -182,6 +189,17 @@ export class OpenAiCompatProviderAdapter implements ProviderAdapter {
           ...(finishReason ? { finishReason } : {}),
         };
       }
+    }
+
+    if (pendingCalls.size > 0) {
+      const leftover = [...pendingCalls.entries()]
+        .sort(([a], [b]) => a - b)
+        .map(([, v]) => ({ id: v.id, name: v.name, argumentsJson: v.args || '{}' }));
+      pendingCalls.clear();
+      yield {
+        toolCalls: leftover,
+        finishReason: 'tool_calls',
+      };
     }
   }
 }

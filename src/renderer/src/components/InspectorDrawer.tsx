@@ -270,6 +270,36 @@ export const InspectorDrawer: React.FC = () => {
                 {stream.lastError}
               </div>
             )}
+            {!stream?.lastError &&
+              (stream?.thoughts.length ?? 0) === 0 &&
+              (stream?.toolHistory.length ?? 0) === 0 && (
+                <div
+                  style={{
+                    padding: 10,
+                    borderRadius: 5,
+                    border: '1px solid var(--bw-border)',
+                    background: '#09090B',
+                    fontSize: 12,
+                    color: 'var(--bw-text-muted)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 4,
+                  }}
+                >
+                  {stream?.lifecycleState === 'spawning' || stream?.lifecycleState === 'working' ? (
+                    <>
+                      <span style={{ color: '#E4E4E7', fontWeight: 500 }}>
+                        {stream.lifecycleDetail ?? `Starting ${agent.executionMode === 'agy_cli' ? 'AGY CLI' : 'agent'} session...`}
+                      </span>
+                      <span style={{ fontSize: 11 }}>
+                        Initializing CLI &amp; workspace tools — streamed steps usually appear within 10–55s.
+                      </span>
+                    </>
+                  ) : (
+                    <span>No turn stream yet — click ▶ Run on a task or send a direct instruction below.</span>
+                  )}
+                </div>
+              )}
             {(stream?.thoughts ?? []).map((t, idx) => (
               <div key={`th_${idx}`} style={{ fontSize: 12, color: '#D4D4D8', whiteSpace: 'pre-wrap' }}>
                 {t}

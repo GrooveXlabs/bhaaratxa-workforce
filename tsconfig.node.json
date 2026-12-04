@@ -21,7 +21,9 @@
   "include": [
     "vitest.config.ts",
     "electron.vite.config.ts",
+    "vite.cli.config.ts",
     "src/shared/**/*.ts",
+    "src/cli/**/*.ts",
     "src/main/**/*.ts",
     "src/preload/**/*.ts",
     "src/renderer/src/studio/themes.ts",

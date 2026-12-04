@@ -15,6 +15,7 @@ const DEFAULT_MODEL_BY_PROVIDER: Record<ProviderId, string> = {
   anthropic: 'claude-sonnet-4-5',
   openrouter: 'anthropic/claude-sonnet-4-5',
   groq: 'llama-3.3-70b-versatile',
+  airouter: 'deepseek/deepseek-v4-flash-0731',
   ollama: 'qwen2.5-coder:7b',
 };
 
@@ -25,8 +26,8 @@ export const HireEmployeeModal: React.FC = () => {
   const [roleId, setRoleId] = useState(defaultRole.roleId);
   const [displayName, setDisplayName] = useState(defaultRole.defaultPersona);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('native_byok');
-  const [provider, setProvider] = useState<ProviderId>('gemini');
-  const [model, setModel] = useState(DEFAULT_MODEL_BY_PROVIDER.gemini);
+  const [provider, setProvider] = useState<ProviderId>('airouter');
+  const [model, setModel] = useState(DEFAULT_MODEL_BY_PROVIDER.airouter);
   const [agyModel, setAgyModel] = useState('');
   const [hairStyle, setHairStyle] = useState<HairStyle>(defaultRole.defaultAvatar.hairStyle);
   const [outfitStyle, setOutfitStyle] = useState<OutfitStyle>(defaultRole.defaultAvatar.outfitStyle);
@@ -151,6 +152,7 @@ export const HireEmployeeModal: React.FC = () => {
                 onChange={(e) => handleProviderChange(e.target.value as ProviderId)}
                 style={{ marginTop: 4 }}
               >
+                <option value="airouter">AiRouter (DeepSeek V4 Flash)</option>
                 <option value="gemini">Google Gemini</option>
                 <option value="openai">OpenAI</option>
                 <option value="anthropic">Anthropic Claude</option>

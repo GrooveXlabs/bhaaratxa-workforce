@@ -253,8 +253,15 @@ describe('Edge Cases: IPC Security Bounds, Merge Guards, AGY Framing & Concurren
       permissions: { allow: string[]; deny: string[] };
     };
     expect(scopedSettings.permissions.deny).toContain('command(curl *)');
+    expect(scopedSettings.permissions.deny).toContain('command(curl:*)');
+    expect(scopedSettings.permissions.deny).toContain('command(Remove-Item:*)');
     expect(scopedSettings.permissions.deny).toContain('write_file(.bhaaratxa/)');
+    expect(scopedSettings.permissions.deny).toContain('write_to_file(.bhaaratxa/)');
     expect(scopedSettings.permissions.allow).toContain('command(git status)');
+    expect(scopedSettings.permissions.allow).toContain('command(git status:*)');
+    expect(scopedSettings.permissions.allow).toContain('command(Get-ChildItem:*)');
+    expect(scopedSettings.permissions.allow).toContain('write_to_file(*)');
+    expect(scopedSettings.permissions.allow).toContain('replace_file_content(*)');
 
     let capturedArgs: string[] = [];
     const richEvents: Array<{ type: string; toolName?: string; summary?: string; ok?: boolean; text?: string }> = [];

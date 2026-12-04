@@ -41,6 +41,7 @@ export interface AgentStreamState {
   toolHistory: Array<{ callId: string; toolName: string; summary: string; ok?: boolean; durationMs?: number }>;
   breakerTier: GuardTier;
   lifecycleState: string;
+  lifecycleDetail: string | null;
   lastError: string | null;
 }
 
@@ -151,6 +152,7 @@ const EMPTY_STREAM: AgentStreamState = {
   toolHistory: [],
   breakerTier: 'healthy',
   lifecycleState: 'idle',
+  lifecycleDetail: null,
   lastError: null,
 };
 
@@ -291,6 +293,7 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
           toolHistory: [...cur.toolHistory],
           breakerTier: cur.breakerTier,
           lifecycleState: cur.lifecycleState,
+          lifecycleDetail: cur.lifecycleDetail,
           lastError: cur.lastError,
         };
       };
@@ -303,6 +306,7 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
         case 'agent.lifecycle': {
           const s = ensureStream(event.agentId);
           s.lifecycleState = event.state;
+          s.lifecycleDetail = event.detail ?? null;
           if (event.state === 'error') {
             s.lastError = event.detail ?? 'Agent execution error';
           } else if (event.state === 'working' || event.state === 'idle') {

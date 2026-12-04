@@ -13,6 +13,10 @@
   },
   "type": "module",
   "main": "./out/main/index.js",
+  "bin": {
+    "bw": "./out/cli/index.js",
+    "bhaaratxa-workforce": "./out/cli/index.js"
+  },
   "engines": {
     "node": ">=22.0.0"
   },
@@ -20,12 +24,14 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p apps/web-launch/tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "build": "electron-vite build",
+    "build": "electron-vite build && vite build --config vite.cli.config.ts",
+    "build:cli": "vite build --config vite.cli.config.ts",
+    "cli": "tsx --tsconfig tsconfig.node.json src/cli/index.ts",
     "rebuild:electron": "electron-rebuild -f -w node-pty",
     "demo": "tsx --tsconfig tsconfig.node.json src/main/demo/sprintSim.ts",
     "audit:cleanroom": "tsx --tsconfig tsconfig.node.json scripts/clean-room-audit.ts",
     "audit:ci": "tsx --tsconfig tsconfig.node.json scripts/clean-room-audit.ts --allow-missing-target",
-    "dist:win": "electron-vite build && electron-builder --win --x64"
+    "dist:win": "npm run build && electron-builder --win --x64"
   },
   "dependencies": {
     "@noble/ed25519": "3.2.0",

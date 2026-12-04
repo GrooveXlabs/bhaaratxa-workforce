@@ -56,12 +56,13 @@ import {
 import { reapOrphanedPtyProcesses, type OrphanReaperDeps } from './pty/orphanReaper';
 import { SseHookServer } from './pty/sseHookServer';
 
-const DEFAULT_MODEL_BY_PROVIDER: Record<ProviderId, string> = {
+export const DEFAULT_MODEL_BY_PROVIDER: Record<ProviderId, string> = {
   gemini: 'gemini-2.5-flash',
   openai: 'gpt-4.1',
   anthropic: 'claude-sonnet-4-5',
   openrouter: 'anthropic/claude-sonnet-4-5',
   groq: 'llama-3.3-70b-versatile',
+  airouter: 'deepseek/deepseek-v4-flash-0731',
   ollama: 'qwen2.5-coder:7b',
 };
 
@@ -76,13 +77,22 @@ function buildRolePrompts(
   const role = findRoleTemplate(agent.roleId);
   const roleTitle = role?.title ?? agent.roleId;
   const roleSummary = role?.summary ?? 'Deliver verified production code cleanly inside the bound Git worktree.';
+  const isAgyCli = agent.executionMode === 'agy_cli';
   const systemPrompt = [
     `You are ${agent.displayName} (${roleTitle}), an autonomous software engineer at Bhaaratxa Workforce.`,
     `Role mandate: ${roleSummary}`,
     `Assigned worktree: ${worktreePath} (branch ${branchName}).`,
     `Strict constraints: operate exclusively inside your assigned worktree, follow zero-trust security practices,`,
-    `record architectural insights via update_memory, request peer review via send_task_mail when finished,`,
-    `and concisely summarize the verified changes and test outcomes in your final response.`,
+    ...(isAgyCli
+      ? [
+          `prefer dedicated file/search tools (list_dir, find_by_name, grep_search, view_file/read_file, write_file/write_to_file, replace_file_content);`,
+          `if invoking a shell check, run a single simple command only (never chain or pipe with ';', '|', or '&&' because headless mode denies unsandboxed pipelines),`,
+          `and concisely summarize the verified changes and test outcomes in your final response.`,
+        ]
+      : [
+          `record architectural insights via update_memory, request peer review via send_task_mail when finished,`,
+          `and concisely summarize the verified changes and test outcomes in your final response.`,
+        ]),
   ].join('\n');
 
   const initialPrompt = promptOverride
@@ -92,7 +102,9 @@ function buildRolePrompts(
     : [
         `Execute Sprint Task ${task.id}: ${task.title} [Priority ${task.priority}]`,
         task.description ? `Details:\n${task.description}` : 'No additional task description provided.',
-        `Start by inspecting the repository via list_dir/read_file, implement the requested change in ${worktreePath}, verify with tests where applicable, and report completion.`,
+        isAgyCli
+          ? `Start directly with list_dir/read_file (do NOT run chained or piped shell commands), implement the requested change in ${worktreePath}, verify with single test commands if applicable, and report completion.`
+          : `Start by inspecting the repository via list_dir/read_file, implement the requested change in ${worktreePath}, verify with tests where applicable, and report completion.`,
       ].join('\n\n');
 
   return { systemPrompt, initialPrompt };
@@ -130,6 +142,7 @@ export interface UnifiedRuntimeOptions {
   approvalGate?: ApprovalGate;
   worktreeManager?: WorktreeManager;
   keyVault?: KeyVault;
+  resolveApiKey?: (providerId: ProviderId) => Promise<string | null> | string | null;
   adapters?: Map<ProviderId, ProviderAdapter>;
   hookPort?: number;
   otlpPort?: number;
@@ -140,12 +153,13 @@ export interface UnifiedRuntimeOptions {
   agyOptions?: Partial<AgyRunnerOptions>;
 }
 
-function buildDefaultAdapters(): Map<ProviderId, ProviderAdapter> {
+export function buildDefaultAdapters(): Map<ProviderId, ProviderAdapter> {
   return new Map<ProviderId, ProviderAdapter>([
     ['gemini', new GeminiProviderAdapter()],
     ['openai', new OpenAiCompatProviderAdapter('openai')],
     ['openrouter', new OpenAiCompatProviderAdapter('openrouter')],
     ['groq', new OpenAiCompatProviderAdapter('groq')],
+    ['airouter', new OpenAiCompatProviderAdapter('airouter')],
     ['anthropic', new AnthropicProviderAdapter()],
     ['ollama', new OllamaProviderAdapter()],
   ]);
@@ -178,6 +192,7 @@ export class UnifiedAgentRuntime {
   private readonly swarmHopsByTask = new Map<string, number>();
   private readonly deferredSwarmMails: Array<{ mail: TaskMail; filename: string }> = [];
   private readonly verifyLicenseOptions?: VerifyLicenseOptions;
+  private readonly resolveApiKey?: (providerId: ProviderId) => Promise<string | null> | string | null;
   private busMailUnsubscribe: (() => void) | null = null;
   private autoSwarmEnabled: boolean;
   private cachedLicenseEnvelope: string | null = null;
@@ -187,6 +202,7 @@ export class UnifiedAgentRuntime {
   constructor(options: UnifiedRuntimeOptions) {
     this.bus = options.bus;
     this.keyVault = options.keyVault;
+    this.resolveApiKey = options.resolveApiKey;
     this.verifyLicenseOptions = options.verifyLicenseOptions;
     this.autoSwarmEnabled = options.autoSwarmEnabled ?? false;
     this.worktrees = options.worktreeManager ?? new WorktreeManager(options.bus.projectRoot);
@@ -270,6 +286,7 @@ export class UnifiedAgentRuntime {
       approvalGate: this.approvalGate,
       adapters: options.adapters ?? buildDefaultAdapters(),
       keyVault: this.keyVault,
+      resolveApiKey: options.resolveApiKey,
       emitEvent: (ev) => {
         if (ev.type === 'telemetry.usage') {
           this.otlpCollector.recordUsageSample(ev);
@@ -540,8 +557,15 @@ export class UnifiedAgentRuntime {
 
     if (agent.executionMode === 'native_byok') {
       const providerId: ProviderId = agent.provider ?? 'gemini';
-      if (providerId !== 'ollama' && this.keyVault && !(await this.keyVault.hasProviderKey(providerId))) {
-        throw new Error(`No API key saved for provider "${providerId}". Open "Keys & License" to save an encrypted key first.`);
+      if (providerId !== 'ollama') {
+        const hasVaultKey = this.keyVault ? await this.keyVault.hasProviderKey(providerId) : false;
+        const hasFallbackKey =
+          !hasVaultKey && this.resolveApiKey ? Boolean(await this.resolveApiKey(providerId)) : false;
+        if (!hasVaultKey && !hasFallbackKey && (this.keyVault || this.resolveApiKey)) {
+          throw new Error(
+            `No API key saved for provider "${providerId}". Open "Keys & License" to save an encrypted key first.`,
+          );
+        }
       }
     }
 
@@ -1031,20 +1055,26 @@ export class UnifiedAgentRuntime {
   }
 
   private async performSeedGuidedDemo(): Promise<GuidedDemoSeedResult> {
-    const [license, initialRoster, initialBoard, agyBin, keys] = await Promise.all([
+    const [license, initialRoster, initialBoard, agyBin, keys, hasEnvAirouter] = await Promise.all([
       this.getLicenseStatus(),
       this.bus.loadRoster(),
       this.bus.loadBoard(),
       resolveAgyBinary().catch(() => null),
       this.keyVault ? this.keyVault.listConfigured().catch(() => []) : Promise.resolve([]),
+      this.resolveApiKey
+        ? Promise.resolve(this.resolveApiKey('airouter')).then(Boolean).catch(() => false)
+        : Promise.resolve(false),
     ]);
 
-    const preferredMode = agyBin
-      ? ('agy_cli' as const)
-      : keys.length > 0
+    const hasVaultAirouter = keys.some((k) => k.provider === 'airouter');
+    const preferredMode =
+      hasVaultAirouter || hasEnvAirouter || keys.length > 0
         ? ('native_byok' as const)
-        : ('demo_scripted' as const);
-    const preferredProvider = keys[0]?.provider ?? 'gemini';
+        : agyBin
+          ? ('agy_cli' as const)
+          : ('demo_scripted' as const);
+    const preferredProvider: ProviderId =
+      hasVaultAirouter || hasEnvAirouter ? 'airouter' : (keys[0]?.provider ?? 'airouter');
 
     const starterTemplates = [
       { agentId: 'arjun-arch', roleId: 'engineering-lead', displayName: 'Arjun Mehta' },

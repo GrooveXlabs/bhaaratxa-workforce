@@ -15,6 +15,7 @@ import { bytesToBase64, serializeLicenseSigningPayload } from '@shared/licensing
 import { BHAARATXA_ROLE_TEMPLATES } from '@shared/roles';
 import { WorkspaceBus } from '../src/main/bus/workspaceBus';
 import { normalizeCommandScope } from '../src/main/runtime/approvalGate';
+import { resolveProviderApiKeyFromEnv } from '../src/main/runtime/native/nativeApiRunner';
 import { GeminiProviderAdapter } from '../src/main/runtime/native/providers/gemini';
 import { OllamaProviderAdapter } from '../src/main/runtime/native/providers/ollama';
 import { OpenAiCompatProviderAdapter } from '../src/main/runtime/native/providers/openaiCompat';
@@ -123,6 +124,37 @@ describe('Phase 3 Mode A NativeApiRunner, Providers, SSRF & Licensing Enforcemen
 
     const oai = new OpenAiCompatProviderAdapter('groq');
     expect(oai.id).toBe('groq');
+
+    // AiRouter adapter allowlisting, env resolution, and SSE tool-call streaming
+    expect(assertAllowedCloudEndpoint('https://api.airouter.in/v1/chat/completions', new Set(['api.airouter.in'])).hostname).toBe('api.airouter.in');
+    expect(resolveProviderApiKeyFromEnv('airouter', { AIROUTER_API_KEY: '  sk-air-env-test  ' })).toBe('sk-air-env-test');
+    expect(resolveProviderApiKeyFromEnv('airouter', {})).toBeNull();
+
+    let airAuthHeader: string | string[] | undefined;
+    const airSrv = http.createServer((req, res) => {
+      airAuthHeader = req.headers.authorization;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: {"choices":[{"delta":{"content":"AiRouter ready"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":3}}\n\n');
+      res.end('data: [DONE]\n\n');
+    });
+    servers.push(airSrv);
+    await new Promise<void>((resolve) => airSrv.listen(0, '127.0.0.1', resolve));
+    const airPort = (airSrv.address() as { port: number }).port;
+
+    const airouter = new OpenAiCompatProviderAdapter('airouter', {
+      endpointUrl: `http://127.0.0.1:${airPort}/v1/chat/completions`,
+      allowMockEndpoint: true,
+    });
+    const airChunks = [];
+    for await (const c of airouter.streamTurn(
+      { model: 'deepseek/deepseek-v4-flash-0731', systemPrompt: 'sys', messages: [{ role: 'user', content: 'ping' }], tools: [] },
+      'sk-air-mock-9999',
+      new AbortController().signal,
+    )) {
+      airChunks.push(c);
+    }
+    expect(airAuthHeader).toBe('Bearer sk-air-mock-9999');
+    expect(airChunks.some((c) => c.textDelta === 'AiRouter ready')).toBe(true);
   });
 
   it('scrubs secrets from child shell env and rejects shell metacharacters from approve_session prefix scoping', () => {
