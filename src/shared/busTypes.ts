@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import { z } from 'zod';
 import type { AgentAvatarConfig } from './roles';
@@ -68,11 +66,32 @@ export const BoardTaskSchema = z.object({
   worktreeBranch: z.string().min(1).optional(),
   worktreePath: z.string().min(1).optional(),
   worktreeRetained: z.boolean().optional(),
+  sprintId: SafeEntityIdSchema.optional(),
+  worktreeOwnerId: SafeEntityIdSchema.optional(),
   humanQuestion: HumanQuestionSchema.optional(),
   createdAt: IsoTimestampSchema,
   updatedAt: IsoTimestampSchema,
 });
 export type BoardTask = z.infer<typeof BoardTaskSchema>;
+
+/** Canonical single source of truth for whether a task's upstream dependencies have settled. */
+export function areTaskDependenciesMet(
+  task: Pick<BoardTask, 'dependsOn' | 'sprintId'>,
+  tasks: ReadonlyArray<Pick<BoardTask, 'id' | 'column' | 'sprintId'>>,
+): { met: boolean; missingIds: string[] } {
+  if (task.dependsOn.length === 0) {
+    return { met: true, missingIds: [] };
+  }
+  const missingIds = task.dependsOn.filter((depId) => {
+    const dep = tasks.find((t) => t.id === depId);
+    if (!dep) return true;
+    const sameSprint = Boolean(task.sprintId && dep.sprintId === task.sprintId);
+    return sameSprint
+      ? dep.column !== 'review' && dep.column !== 'done'
+      : dep.column !== 'done';
+  });
+  return { met: missingIds.length === 0, missingIds };
+}
 
 export const BoardDocumentSchema = z.object({
   schemaVersion: z.literal(1),

@@ -1,6 +1,6 @@
 <!--
-Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
-Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
+Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
+Licensed under the Apache License, Version 2.0.
 -->
 
 # Security Policy
@@ -9,8 +9,9 @@ Proprietary & Confidential. Unauthorised copying, distribution, or reverse engin
 
 | Version | Supported |
 |---|---|
+| `0.3.x` | Yes |
 | `0.2.x` | Yes |
-| `0.1.x` | Yes |
+| `0.1.x` | Security fixes only |
 
 ---
 
@@ -31,6 +32,10 @@ We acknowledge security reports within **48 hours** and prioritize fixes prior t
 
 1. **Write-Only Secret Storage (`src/main/security/keyVault.ts`):** Provider API keys, license envelopes, and leases are encrypted at rest using Electron `safeStorage` (Windows DPAPI). No IPC handler or preload method can read plaintext secrets back into renderer state.
 2. **Renderer Containment (`src/main/index.ts`, `src/preload/index.ts`, `src/main/security/navigationGuard.ts`):** `BrowserWindow` runs with `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`, `webSecurity: true`, strict CSP (`script-src 'self'`), Zod schema validation on every IPC channel, and blocked cross-origin navigation.
-3. **Filesystem & Worktree Isolation (`src/main/security/fsContainment.ts`):** Lexical canonicalization, `realpath` boundary checks, per-segment `lstat` symlink inspection, kernel `O_NOFOLLOW`, and Windows reserved device-name blocking prevent directory escape across parallel agent worktrees.
-4. **SSRF & Subprocess Controls (`src/main/runtime/`):** Cloud providers enforce HTTPS and host allowlists (`x-goog-api-key` header transport for Gemini); Ollama defaults strictly to `127.0.0.1` and blocks link-local `169.254.0.0/16` metadata ranges; `run_shell` strips host credentials from child environments and rejects metacharacters from saved session prefix approvals.
-5. **Fail-Closed Licensing (`src/shared/licensing.ts`):** `@noble/ed25519` license signature verification runs in Electron Main and fails closed to `starter` (`maxAgents: 3`) on any missing, malformed, tampered, or expired envelope.
+3. **Filesystem & Worktree Isolation (`src/main/security/fsContainment.ts`):** Lexical canonicalization, `realpath` boundary checks, per-segment `lstat` symlink inspection, kernel `O_NOFOLLOW`, Windows reserved device-name blocking, protected mutable path rules (blocking `.git`, `.bhaaratxa`, `.bhaaratxa-worktrees`, `.env*`), and `dev+ino` check-to-unlink guards prevent directory escape and TOCTOU races across parallel agent worktrees.
+4. **OS Consent, SSRF & Subprocess Controls (`src/main/security/osConfig.ts`, `src/main/runtime/`):**
+   - Execution consent and per-repo auto-test trust (`allowRepoTests`) live strictly inside OS config (`~/.bhaaratxa/config.json`) under cross-process locks, never trusting cloned repository configuration alone.
+   - Cloud providers enforce HTTPS and host allowlists (`x-goog-api-key` header transport for Gemini), 90 s idle stream timeouts, and secret redaction across HTTP error payloads; Ollama defaults strictly to `127.0.0.1` (or validated `OLLAMA_HOST`) and blocks link-local `169.254.0.0/16` metadata ranges.
+   - `run_shell` executes with `shell: false` (resolving Windows `.cmd` Node shims directly without cmd.exe injection), strips host credentials from child environments, rejects flags/path traversal/`npx --no-install` bypass vectors from auto-approved commands, and strictly isolates `destructive_write` (`delete_file`) from `approve_session` and `-y` unless explicitly enabled.
+   - `SprintBudgetLedger` enforces synchronous worst-case turn reservation (`$5.00` default cap) before dispatch.
+5. **Fail-Closed Licensing & Safe Updates (`src/shared/licensing.ts`, `src/main/index.ts`):** `@noble/ed25519` license signature verification runs in Electron Main and fails closed to `starter` capabilities on any missing, malformed, tampered, or expired envelope. Commercial capabilities (`otlpTelemetryExport`, `customRolePacks`, `commercialSupportSla`) stay off while local agent concurrency remains uncapped in Apache-2.0. Auto-updates default to `allowPrerelease: false`, `autoDownload: false`, and strict HTTPS GitHub Releases origin validation.

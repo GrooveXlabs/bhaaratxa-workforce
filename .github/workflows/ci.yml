@@ -40,7 +40,7 @@ jobs:
       - name: Install locked dependencies
         run: npm ci
 
-      - name: TypeScript typecheck (Main, Renderer, Web Launch)
+      - name: TypeScript typecheck (Main, CLI, Renderer DOM)
         run: npm run typecheck
 
       - name: Unit & integration test suite
@@ -49,13 +49,10 @@ jobs:
       - name: Deterministic 5-agent sprint demo smoke
         run: npm run demo
 
-      - name: Electron production bundle
+      - name: Electron + CLI production bundle
         run: npm run build
 
-      - name: Web launch companion bundle
-        run: npm --prefix apps/web-launch run build
-
-      - name: Proprietary manifest & leak audit
+      - name: Open-Core manifest & secret leak audit
         run: npm run audit:ci
 
       - name: Production dependency CVE audit

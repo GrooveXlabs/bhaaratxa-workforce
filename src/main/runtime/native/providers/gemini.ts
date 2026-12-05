@@ -1,12 +1,13 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import crypto from 'node:crypto';
 import {
   assertAllowedCloudEndpoint,
+  DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   iterateSseFrames,
+  safeParseJsonObject,
+  scrubSecrets,
   type ProviderAdapter,
   type ProviderStreamChunk,
   type ProviderTurnRequest,
@@ -19,6 +20,7 @@ export interface GeminiAdapterOptions {
   baseOrigin?: string;
   fetchFn?: typeof fetch;
   allowMockEndpoint?: boolean;
+  streamIdleTimeoutMs?: number;
 }
 
 /**
@@ -30,11 +32,13 @@ export class GeminiProviderAdapter implements ProviderAdapter {
   private readonly baseOrigin: string;
   private readonly fetchFn: typeof fetch;
   private readonly allowMockEndpoint: boolean;
+  private readonly streamIdleTimeoutMs: number;
 
   constructor(options: GeminiAdapterOptions = {}) {
     this.baseOrigin = options.baseOrigin ?? 'https://generativelanguage.googleapis.com';
     this.fetchFn = options.fetchFn ?? fetch;
     this.allowMockEndpoint = options.allowMockEndpoint ?? false;
+    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
   }
 
   async *streamTurn(
@@ -77,7 +81,7 @@ export class GeminiProviderAdapter implements ProviderAdapter {
           parts.push({
             functionCall: {
               name: tc.name,
-              args: JSON.parse(tc.argumentsJson || '{}') as Record<string, unknown>,
+              args: safeParseJsonObject(tc.argumentsJson || '{}'),
             },
           });
         }
@@ -121,14 +125,14 @@ export class GeminiProviderAdapter implements ProviderAdapter {
 
     if (!response.ok) {
       const errBody = await response.text().catch(() => '');
-      throw new Error(`Gemini HTTP ${response.status}: ${errBody.slice(0, 400)}`);
+      throw new Error(`Gemini HTTP ${response.status}: ${scrubSecrets(errBody).slice(0, 400)}`);
     }
 
-    for await (const frame of iterateSseFrames(response.body)) {
+    for await (const frame of iterateSseFrames(response.body, this.streamIdleTimeoutMs)) {
       if (frame.data === '[DONE]') {
         break;
       }
-      const parsed = JSON.parse(frame.data) as {
+      let parsed: {
         candidates?: Array<{
           content?: { parts?: Array<{ text?: string; functionCall?: { name: string; args?: Record<string, unknown> } }> };
           finishReason?: string;
@@ -139,6 +143,11 @@ export class GeminiProviderAdapter implements ProviderAdapter {
           cachedContentTokenCount?: number;
         };
       };
+      try {
+        parsed = JSON.parse(frame.data) as typeof parsed;
+      } catch {
+        continue;
+      }
 
       const candidate = parsed.candidates?.[0];
       const toolCalls: Array<{ id: string; name: string; argumentsJson: string }> = [];

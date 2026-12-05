@@ -1,12 +1,10 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { PreflightBinaryStatus, PreflightReport } from '@shared/ipc';
+import type { CliPathStatus, PreflightBinaryStatus, PreflightReport } from '@shared/ipc';
 import { resolveOpenCodeBinary } from '../runtime/pty/openCodeBinary';
 
 export interface AgyBinaryDeps {
@@ -160,5 +158,176 @@ export async function runSystemPreflight(options: {
     agy,
     safeStorageAvailable: options.safeStorageAvailable,
     startupError: options.startupError ?? null,
+  };
+}
+
+export function normalizePathEntry(entry: string): string {
+  return entry.trim().replace(/^"(.*)"$/, '$1').replace(/[\\/]+$/, '');
+}
+
+/** Merges `targetDir` into a `;`-delimited Windows PATH string without length truncation. */
+export function mergeUserPathEntries(
+  currentPathRaw: string,
+  targetDir: string,
+): { nextPath: string; alreadyPresent: boolean } {
+  const normalizedTarget = normalizePathEntry(targetDir);
+  const targetLower = normalizedTarget.toLowerCase();
+  const entries = currentPathRaw
+    .split(';')
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  const alreadyPresent = entries.some((segment) => normalizePathEntry(segment).toLowerCase() === targetLower);
+  if (alreadyPresent) {
+    return { nextPath: entries.join(';'), alreadyPresent: true };
+  }
+  return { nextPath: [...entries, normalizedTarget].join(';'), alreadyPresent: false };
+}
+
+export function resolveCliBinDirectory(options: {
+  isPackaged?: boolean;
+  resourcesPath?: string;
+  cwd?: string;
+} = {}): { binDir: string; cliEntryExists: boolean } {
+  const packaged = Boolean(options.isPackaged);
+  const resourcesPath = options.resourcesPath ?? process.resourcesPath ?? '';
+  if (packaged && resourcesPath) {
+    const binDir = path.join(resourcesPath, 'bin');
+    const cmdExists = fs.existsSync(path.join(binDir, 'bw.cmd'));
+    const entryExists = fs.existsSync(path.join(resourcesPath, 'cli', 'index.js'));
+    return { binDir, cliEntryExists: cmdExists && entryExists };
+  }
+  const baseCwd = options.cwd ?? process.cwd();
+  const binDir = path.join(baseCwd, 'scripts');
+  const cmdExists = fs.existsSync(path.join(binDir, 'bw.cmd'));
+  const entryExists = fs.existsSync(path.join(baseCwd, 'out', 'cli', 'index.js'));
+  return { binDir, cliEntryExists: cmdExists && entryExists };
+}
+
+async function readWindowsUserPath(env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', '[Environment]::GetEnvironmentVariable("Path","User")'],
+      { timeout: 5_000, windowsHide: true, env },
+      (err, stdout) => {
+        if (err) {
+          resolve(null);
+          return;
+        }
+        resolve(stdout.replace(/[\r\n]+$/, ''));
+      },
+    );
+  });
+}
+
+async function writeWindowsUserPath(nextPath: string, env: NodeJS.ProcessEnv = process.env): Promise<{ ok: boolean; detail?: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '[Environment]::SetEnvironmentVariable("Path", $env:BW_NEXT_USER_PATH, "User")',
+      ],
+      { timeout: 5_000, windowsHide: true, env: { ...env, BW_NEXT_USER_PATH: nextPath } },
+      (err, _stdout, stderr) => {
+        if (err) {
+          resolve({ ok: false, detail: (stderr || err.message).trim() });
+          return;
+        }
+        resolve({ ok: true });
+      },
+    );
+  });
+}
+
+export async function getCliPathStatus(options: {
+  platform?: NodeJS.Platform;
+  isPackaged?: boolean;
+  resourcesPath?: string;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): Promise<CliPathStatus> {
+  const platform = options.platform ?? process.platform;
+  const { binDir, cliEntryExists } = resolveCliBinDirectory(options);
+  if (platform !== 'win32') {
+    return {
+      supported: false,
+      binDir,
+      cliEntryExists,
+      onPath: false,
+      updated: false,
+      detail: 'Automatic User PATH registration runs on Windows x64; link or run out/cli/index.js with Node >=22.',
+    };
+  }
+  const userPath = (await readWindowsUserPath(options.env)) ?? (options.env?.PATH ?? process.env.PATH ?? '');
+  const merged = mergeUserPathEntries(userPath, binDir);
+  return {
+    supported: true,
+    binDir,
+    cliEntryExists,
+    onPath: merged.alreadyPresent,
+    updated: false,
+    detail: !cliEntryExists
+      ? `Build or install CLI payload first (expected under ${binDir}).`
+      : merged.alreadyPresent
+        ? `bw CLI directory registered on Windows User PATH (${binDir}).`
+        : `Ready to register ${binDir} on Windows User PATH via safe .NET API.`,
+  };
+}
+
+export async function installCliToUserPath(options: {
+  platform?: NodeJS.Platform;
+  isPackaged?: boolean;
+  resourcesPath?: string;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): Promise<CliPathStatus> {
+  const platform = options.platform ?? process.platform;
+  const { binDir, cliEntryExists } = resolveCliBinDirectory(options);
+  if (platform !== 'win32') {
+    return getCliPathStatus(options);
+  }
+  if (!cliEntryExists) {
+    return {
+      supported: true,
+      binDir,
+      cliEntryExists: false,
+      onPath: false,
+      updated: false,
+      detail: `Cannot register PATH: CLI runtime files not found under ${binDir}. Run npm run build:cli first.`,
+    };
+  }
+  const currentUserPath = (await readWindowsUserPath(options.env)) ?? '';
+  const merged = mergeUserPathEntries(currentUserPath, binDir);
+  if (merged.alreadyPresent) {
+    return {
+      supported: true,
+      binDir,
+      cliEntryExists: true,
+      onPath: true,
+      updated: false,
+      detail: `bw CLI is already registered on Windows User PATH (${binDir}). Open a new terminal and run bw --version.`,
+    };
+  }
+  const writeRes = await writeWindowsUserPath(merged.nextPath, options.env);
+  if (!writeRes.ok) {
+    return {
+      supported: true,
+      binDir,
+      cliEntryExists: true,
+      onPath: false,
+      updated: false,
+      detail: `Failed to update Windows User PATH: ${writeRes.detail ?? 'unknown error'}`,
+    };
+  }
+  return {
+    supported: true,
+    binDir,
+    cliEntryExists: true,
+    onPath: true,
+    updated: true,
+    detail: `Added ${binDir} to Windows User PATH cleanly. Open a new terminal and run bw --version.`,
   };
 }

@@ -1,9 +1,13 @@
-# Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
-# Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
+# Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
+# Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 appId: com.bhaaratxa.workforce
 productName: Bhaaratxa Workforce
-copyright: Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
+copyright: Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
+publish:
+  provider: github
+  owner: GrooveXlabs
+  repo: bhaaratxa-workforce
 asar: true
 asarUnpack:
   - "**/node_modules/node-pty/**"
@@ -23,8 +27,17 @@ files:
 extraResources:
   - from: build/icon.ico
     to: icon.ico
+  - from: LICENSE
+    to: LICENSE
+  - from: THIRD_PARTY_NOTICES.txt
+    to: THIRD_PARTY_NOTICES.txt
+  - from: out/cli
+    to: cli
+  - from: scripts/bw.cmd
+    to: bin/bw.cmd
 win:
   icon: build/icon.ico
+  artifactName: Bhaaratxa-Workforce-Setup-${version}.${ext}
   target:
     - target: nsis
       arch:

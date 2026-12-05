@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -27,7 +25,7 @@ import {
   type ProviderTurnRequest,
 } from '../src/main/runtime/native/providers/types';
 import { buildScrubbedShellEnv } from '../src/main/runtime/native/toolExecutor';
-import { LicenseAgentLimitError, UnifiedAgentRuntime } from '../src/main/runtime/unifiedRuntime';
+import { UnifiedAgentRuntime } from '../src/main/runtime/unifiedRuntime';
 import { KeyVault, type SafeStorageBackend } from '../src/main/security/keyVault';
 
 function createMockSafeStorage(): SafeStorageBackend {
@@ -346,7 +344,7 @@ describe('Phase 3 Mode A NativeApiRunner, Providers, SSRF & Licensing Enforcemen
     expect(events.some((e) => e.type === 'telemetry.usage')).toBe(true);
   });
 
-  it('enforces starter tier maxAgents=3 in UnifiedAgentRuntime.hireAgent until valid Ed25519 Pro envelope is set', async () => {
+  it('allows unlimited local agents without a license and still validates a signed Pro envelope', async () => {
     const projDir = initTempGitProject();
     const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bw-lic-rt-'));
     tempDirs.push(projDir, userDataDir);
@@ -363,8 +361,12 @@ describe('Phase 3 Mode A NativeApiRunner, Providers, SSRF & Licensing Enforcemen
     runtimes.push(runtime);
     await runtime.start();
 
+    const starter = await runtime.getLicenseStatus();
+    expect(starter.valid).toBe(false);
+    expect(starter.tier).toBe('starter');
+
     const r = BHAARATXA_ROLE_TEMPLATES[0]!;
-    for (const id of ['a1', 'a2', 'a3']) {
+    for (const id of ['a1', 'a2', 'a3', 'a4']) {
       await runtime.hireAgent({
         agentId: id,
         displayName: id,
@@ -373,18 +375,9 @@ describe('Phase 3 Mode A NativeApiRunner, Providers, SSRF & Licensing Enforcemen
         avatar: r.defaultAvatar,
       });
     }
+    expect((await bus.loadRoster()).agents).toHaveLength(4);
 
-    await expect(
-      runtime.hireAgent({
-        agentId: 'a4',
-        displayName: 'Fourth Agent',
-        roleId: r.roleId,
-        executionMode: 'opencode_pty',
-        avatar: r.defaultAvatar,
-      }),
-    ).rejects.toThrowError(LicenseAgentLimitError);
-
-    // Issue Pro license and verify 4th agent unlocks cleanly
+    // Issue Pro license and verify commercial capabilities unlock cleanly.
     const unsigned = {
       v: 1 as const,
       licenseId: 'lic_pro_99',
@@ -397,14 +390,15 @@ describe('Phase 3 Mode A NativeApiRunner, Providers, SSRF & Licensing Enforcemen
     const status = await runtime.setLicenseEnvelope(JSON.stringify({ ...unsigned, signatureB64: bytesToBase64(sig) }));
     expect(status.valid).toBe(true);
     expect(status.tier).toBe('pro');
+    expect(status.capabilities.otlpTelemetryExport).toBe(true);
 
-    const hired4 = await runtime.hireAgent({
-      agentId: 'a4',
-      displayName: 'Fourth Agent',
+    const hired5 = await runtime.hireAgent({
+      agentId: 'a5',
+      displayName: 'Fifth Agent',
       roleId: r.roleId,
       executionMode: 'opencode_pty',
       avatar: r.defaultAvatar,
     });
-    expect(hired4.agentId).toBe('a4');
+    expect(hired5.agentId).toBe('a5');
   });
 });

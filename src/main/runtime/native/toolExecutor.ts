@@ -1,16 +1,29 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { SpeechActSchema, SafeEntityIdSchema, type SpeechAct } from '@shared/busTypes';
+import {
+  BoardDocumentSchema,
+  SpeechActSchema,
+  SafeEntityIdSchema,
+  TaskPrioritySchema,
+  type BoardTask,
+  type SpeechAct,
+} from '@shared/busTypes';
+import { BhaaratxaError } from '@shared/errors';
+import { findRoleTemplate } from '@shared/roles';
 import { writeAtomic } from '../../bus/atomicFs';
 import { WorkspaceBus, type MemorySectionHeading } from '../../bus/workspaceBus';
-import { readContainedText, safeResolve } from '../../security/fsContainment';
-import { ApprovalGate } from '../approvalGate';
+import {
+  assertMutableWorktreePath,
+  deleteContainedFile,
+  readContainedText,
+  safeResolve,
+} from '../../security/fsContainment';
+import { ApprovalGate, tokenizeCommandArgv } from '../approvalGate';
+import { extractExeFromCmdShim, quoteWin32Arg } from '../pty/openCodeBinary';
 import type { ProviderToolSpec } from './providers/types';
 
 export interface ToolExecutionContext {
@@ -20,10 +33,29 @@ export interface ToolExecutionContext {
   bus: WorkspaceBus;
   approvalGate: ApprovalGate;
   signal?: AbortSignal;
+  isLeadAgent?: boolean;
   onWorkspaceWrite?: () => void;
   onTaskMailSent?: () => void;
   onMemoryUpdated?: () => void;
+  onBoardUpdated?: () => void;
 }
+
+/** Structured policy/containment exception returned safely to models AND tracked as tool failures by CircuitBreaker. */
+export class ToolPolicyError extends BhaaratxaError {}
+
+const MAX_TASKS_PER_SPRINT = 12;
+const MAX_TASK_DEP_DEPTH = 2;
+const SKIPPED_SEARCH_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '.bhaaratxa',
+  '.bhaaratxa-worktrees',
+  'dist',
+  'out',
+  'build',
+  '.next',
+  'coverage',
+]);
 
 const MAX_SEARCH_MATCHES = 100;
 const MAX_SHELL_OUTPUT_BYTES = 64 * 1024;
@@ -139,6 +171,69 @@ export const NATIVE_AGENT_TOOLS: readonly ProviderToolSpec[] = [
       required: ['scope', 'section', 'content'],
     },
   },
+  {
+    name: 'git_status',
+    description: 'Inspect git branch and short working tree status inside the bound worktree without needing shell approval.',
+    jsonSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'git_diff',
+    description: 'Inspect unified git diff inside the bound worktree without needing shell approval.',
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'delete_file',
+    description: 'Delete a single file inside the bound git worktree (never deletes directories, .git, or .bhaaratxa state).',
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+      },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'create_task',
+    description: 'Create a new Kanban sprint task in WorkspaceBus and assign a hired specialist engineer.',
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        title: { type: 'string' },
+        description: { type: 'string' },
+        priority: { type: 'string', enum: ['P0', 'P1', 'P2'] },
+        assigneeId: { type: 'string' },
+        reviewerId: { type: 'string' },
+        dependsOn: { type: 'array', items: { type: 'string' } },
+        column: { type: 'string', enum: ['todo', 'backlog'] },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'update_task',
+    description: 'Update an existing Kanban task status, assignee, reviewer, priority, or notes (cannot bypass Merge to mark done).',
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string' },
+        column: { type: 'string', enum: ['todo', 'backlog', 'review', 'blocked'] },
+        assigneeId: { type: 'string' },
+        reviewerId: { type: 'string' },
+        priority: { type: 'string', enum: ['P0', 'P1', 'P2'] },
+        appendNote: { type: 'string' },
+      },
+      required: ['taskId'],
+    },
+  },
 ];
 
 /** Returns a sanitized copy of `process.env` stripping parent secrets prior to child shell execution. */
@@ -188,26 +283,23 @@ function readWorktreeOrSharedBusFile(ctx: ToolExecutionContext, requestedPath: s
   return readContainedText(ctx.worktreeRoot, requestedPath);
 }
 
-function listContainedDirectory(worktreeRoot: string, relDir: string, maxDepth: number): string[] {
+async function listContainedDirectory(worktreeRoot: string, relDir: string, maxDepth: number): Promise<string[]> {
   const startDir = relDir === '.' || relDir === '' ? safeResolve(worktreeRoot, '.') : safeResolve(worktreeRoot, relDir);
   const results: string[] = [];
 
-  function walk(dir: string, relPrefix: string, depth: number): void {
+  async function walk(dir: string, relPrefix: string, depth: number): Promise<void> {
     if (depth > maxDepth || results.length >= 500) {
       return;
     }
-    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    const entries = (await fs.promises.readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '.bhaaratxa') {
-        continue;
-      }
-      if (entry.isSymbolicLink()) {
+      if (SKIPPED_SEARCH_DIRS.has(entry.name) || entry.isSymbolicLink()) {
         continue;
       }
       const nextRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
         results.push(`${nextRel}/`);
-        walk(path.join(dir, entry.name), nextRel, depth + 1);
+        await walk(path.join(dir, entry.name), nextRel, depth + 1);
       } else if (entry.isFile()) {
         results.push(nextRel);
       }
@@ -217,30 +309,35 @@ function listContainedDirectory(worktreeRoot: string, relDir: string, maxDepth: 
     }
   }
 
-  walk(startDir, relDir === '.' ? '' : relDir.replace(/\\/g, '/').replace(/\/+$/, ''), 0);
+  await walk(startDir, relDir === '.' ? '' : relDir.replace(/\\/g, '/').replace(/\/+$/, ''), 0);
   return results;
 }
 
-function searchWorktreeCode(worktreeRoot: string, query: string, globFilter?: string): Array<{ file: string; line: number; text: string }> {
+async function searchWorktreeCode(worktreeRoot: string, query: string, globFilter?: string): Promise<Array<{ file: string; line: number; text: string }>> {
   if (!query) {
-    throw new Error('search_code query must be non-empty.');
+    throw new ToolPolicyError({
+      code: 'BW_TOOL_INVALID_ARG',
+      what: 'search_code query must be non-empty.',
+      fix: 'Supply a non-empty search string in query.',
+      recovery: { safeToRetry: true, sideEffects: 'none' },
+    });
   }
   const matches: Array<{ file: string; line: number; text: string }> = [];
   const extFilter = globFilter?.startsWith('*.') ? globFilter.slice(1).toLowerCase() : null;
 
-  function scanDir(dir: string, relPrefix: string): void {
+  async function scanDir(dir: string, relPrefix: string): Promise<void> {
     if (matches.length >= MAX_SEARCH_MATCHES) {
       return;
     }
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.name === '.git' || entry.name === 'node_modules' || entry.isSymbolicLink()) {
+      if (SKIPPED_SEARCH_DIRS.has(entry.name) || entry.isSymbolicLink()) {
         continue;
       }
       const nextRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        scanDir(fullPath, nextRel);
+        await scanDir(fullPath, nextRel);
       } else if (entry.isFile()) {
         if (extFilter && !entry.name.toLowerCase().endsWith(extFilter)) {
           continue;
@@ -263,20 +360,106 @@ function searchWorktreeCode(worktreeRoot: string, query: string, globFilter?: st
     }
   }
 
-  scanDir(safeResolve(worktreeRoot, '.'), '');
+  await scanDir(safeResolve(worktreeRoot, '.'), '');
   return matches;
 }
 
-function execContainedShell(
+function extractNodeScriptFromCmdShim(shimPath: string, shimContent: string): string | null {
+  const shimDir = path.win32.dirname(shimPath);
+  const nodeJsRe = /["']?((?:%~?dp0%|%~?dp0|%dp0%)[^"'\r\n]*?\.(?:mjs|cjs|js))["']?/gi;
+  for (const match of shimContent.matchAll(nodeJsRe)) {
+    const rawTarget = match[1];
+    if (!rawTarget) continue;
+    const normalizedRel = rawTarget
+      .replace(/^%~?dp0%[\\/]?/i, '')
+      .replace(/^%~?dp0[\\/]?/i, '')
+      .replace(/^%dp0%[\\/]?/i, '');
+    const candidate = path.win32.normalize(path.win32.join(shimDir, normalizedRel));
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+async function resolveWin32DirectSpawn(
+  cwd: string,
+  rawExe: string,
+  args: readonly string[],
+): Promise<{ command: string; args: string[] }> {
+  const baseName = path.basename(rawExe);
+  const hasExt = /\.(?:exe|cmd|bat|ps1)$/i.test(baseName);
+  const localBinDir = path.join(cwd, 'node_modules', '.bin');
+  const candidates: string[] = [];
+
+  if (path.isAbsolute(rawExe) || rawExe.includes('/') || rawExe.includes('\\')) {
+    candidates.push(rawExe);
+  } else {
+    if (!hasExt) {
+      candidates.push(path.join(localBinDir, `${baseName}.cmd`), path.join(localBinDir, `${baseName}.exe`));
+    } else {
+      candidates.push(path.join(localBinDir, baseName));
+    }
+    const whereOut = await new Promise<string[]>((resolve) => {
+      execFile('where.exe', [rawExe], { cwd, timeout: 3000, windowsHide: true }, (_err, stdout) => {
+        resolve((stdout ?? '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
+      });
+    });
+    candidates.push(...whereOut);
+  }
+
+  for (const candidate of candidates) {
+    if (!fs.existsSync(candidate)) continue;
+    const ext = path.win32.extname(candidate).toLowerCase();
+    if (ext === '.exe') {
+      return { command: candidate, args: [...args] };
+    }
+    if (ext === '.cmd' || ext === '.bat') {
+      const shimText = await fs.promises.readFile(candidate, 'utf8').catch(() => '');
+      const nodeScript = extractNodeScriptFromCmdShim(candidate, shimText);
+      if (nodeScript) {
+        return { command: process.execPath, args: [nodeScript, ...args] };
+      }
+      const exeTarget = extractExeFromCmdShim(candidate, shimText, fs.existsSync);
+      if (exeTarget) {
+        return { command: exeTarget, args: [...args] };
+      }
+      const quotedLine = [quoteWin32Arg(candidate), ...args.map((a) => quoteWin32Arg(a))].join(' ');
+      return {
+        command: process.env.COMSPEC || 'cmd.exe',
+        args: ['/d', '/s', '/c', quotedLine],
+      };
+    }
+  }
+
+  return { command: rawExe, args: [...args] };
+}
+
+async function execContainedShell(
   cwd: string,
   command: string,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
+  const argv = tokenizeCommandArgv(command);
+  if (!argv || argv.length === 0) {
+    throw new ToolPolicyError({
+      code: 'BW_SHELL_OPERATORS_BLOCKED',
+      what: 'run_shell requires clean argv without shell operators (&&, ||, |, ;, >, <, $(), %VAR%) or unbalanced quotes.',
+      fix: 'Execute one clean command at a time without shell chaining operators.',
+      recovery: { safeToRetry: true, sideEffects: 'none' },
+    });
+  }
+
+  const [rawExe, ...restArgs] = argv;
+  const spec = process.platform === 'win32'
+    ? await resolveWin32DirectSpawn(cwd, rawExe!, restArgs)
+    : { command: rawExe!, args: restArgs };
+
   return new Promise((resolve, reject) => {
-    const child = spawn(command, {
+    const child = spawn(spec.command, spec.args, {
       cwd,
-      shell: true,
+      shell: false,
       detached: process.platform !== 'win32',
       windowsHide: true,
       env: buildScrubbedShellEnv(),
@@ -329,7 +512,81 @@ function execContainedShell(
   });
 }
 
-/** Executes one of the 8 sandboxed worktree/bus tools requested by a native agent turn. */
+function execBoundedReadGit(cwd: string, args: string[], maxBytes = 32 * 1024): Promise<{ text: string; truncated: boolean }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', args, {
+      cwd,
+      shell: false,
+      windowsHide: true,
+      env: buildScrubbedShellEnv(),
+    });
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let truncated = false;
+    let stderrBuf = '';
+
+    const timer = setTimeout(() => {
+      if (child.pid) killShellTree(child.pid);
+    }, 10_000);
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (totalBytes >= maxBytes) {
+        truncated = true;
+        return;
+      }
+      const remaining = maxBytes - totalBytes;
+      if (chunk.length > remaining) {
+        chunks.push(chunk.subarray(0, remaining));
+        totalBytes += remaining;
+        truncated = true;
+      } else {
+        chunks.push(chunk);
+        totalBytes += chunk.length;
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrBuf.length < 2048) stderrBuf += chunk.toString('utf8');
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 && !truncated) {
+        reject(new Error(stderrBuf.trim() || `git ${args[0]} exited with code ${code ?? 1}`));
+        return;
+      }
+      resolve({ text: Buffer.concat(chunks).toString('utf8'), truncated });
+    });
+  });
+}
+
+function computeTaskDepth(taskId: string, tasks: readonly BoardTask[], seen = new Set<string>()): number {
+  if (seen.has(taskId)) {
+    throw new ToolPolicyError({
+      code: 'BW_TASK_CYCLE',
+      what: `Dependency cycle detected involving task "${taskId}".`,
+      fix: 'Remove circular dependsOn links before calling create_task.',
+      recovery: { safeToRetry: true, sideEffects: 'none' },
+    });
+  }
+  const task = tasks.find((t) => t.id === taskId);
+  if (!task || task.dependsOn.length === 0) {
+    return 0;
+  }
+  seen.add(taskId);
+  let maxParentDepth = 0;
+  for (const depId of task.dependsOn) {
+    maxParentDepth = Math.max(maxParentDepth, 1 + computeTaskDepth(depId, tasks, new Set(seen)));
+  }
+  return maxParentDepth;
+}
+
+/** Executes one of the sandboxed worktree/bus tools requested by a native agent turn. */
 export async function executeNativeTool(
   toolName: string,
   rawArgs: Record<string, unknown>,
@@ -348,7 +605,7 @@ export async function executeNativeTool(
     case 'write_file': {
       const targetPath = String(rawArgs.path ?? '');
       const content = String(rawArgs.content ?? '');
-      const safeTarget = safeResolve(ctx.worktreeRoot, targetPath);
+      const safeTarget = assertMutableWorktreePath(ctx.worktreeRoot, targetPath);
       await writeAtomic(safeTarget, content);
       ctx.onWorkspaceWrite?.();
       return JSON.stringify({ ok: true, path: targetPath, bytes: Buffer.byteLength(content, 'utf8') });
@@ -359,15 +616,25 @@ export async function executeNativeTool(
       const targetStr = String(rawArgs.target ?? '');
       const replacement = String(rawArgs.replacement ?? '');
       if (targetStr.length === 0) {
-        throw new Error('edit_file target must be a non-empty string.');
+        throw new ToolPolicyError({
+          code: 'BW_TOOL_INVALID_ARG',
+          what: 'edit_file target must be a non-empty string.',
+          fix: 'Provide the exact existing snippet to replace.',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
       }
+      const safeTarget = assertMutableWorktreePath(ctx.worktreeRoot, targetPath);
       const current = readContainedText(ctx.worktreeRoot, targetPath);
       const idx = current.indexOf(targetStr);
       if (idx === -1) {
-        throw new Error(`Target snippet not found in "${targetPath}".`);
+        throw new ToolPolicyError({
+          code: 'BW_EDIT_TARGET_NOT_FOUND',
+          what: `Target snippet not found in "${targetPath}".`,
+          fix: 'Re-read the file and provide exact matching lines for target.',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
       }
       const updated = current.slice(0, idx) + replacement + current.slice(idx + targetStr.length);
-      const safeTarget = safeResolve(ctx.worktreeRoot, targetPath);
       await writeAtomic(safeTarget, updated);
       ctx.onWorkspaceWrite?.();
       return JSON.stringify({ ok: true, path: targetPath });
@@ -378,14 +645,14 @@ export async function executeNativeTool(
       const depth = typeof rawArgs.depth === 'number'
         ? Math.max(0, Math.min(MAX_LIST_DEPTH, Math.floor(rawArgs.depth)))
         : 2;
-      const entries = listContainedDirectory(ctx.worktreeRoot, relPath, depth);
+      const entries = await listContainedDirectory(ctx.worktreeRoot, relPath, depth);
       return JSON.stringify({ path: relPath, entries });
     }
 
     case 'search_code': {
       const query = String(rawArgs.query ?? '');
       const glob = typeof rawArgs.glob === 'string' ? rawArgs.glob : undefined;
-      const matches = searchWorktreeCode(ctx.worktreeRoot, query, glob);
+      const matches = await searchWorktreeCode(ctx.worktreeRoot, query, glob);
       return JSON.stringify({ count: matches.length, matches });
     }
 
@@ -402,7 +669,12 @@ export async function executeNativeTool(
         signal: ctx.signal,
       });
       if (outcome.decision === 'reject') {
-        throw new Error(`Shell command rejected by approval gate: ${outcome.reason ?? 'user rejected'}`);
+        throw new ToolPolicyError({
+          code: 'BW_APPROVAL_REJECTED',
+          what: `Shell command rejected by approval gate: ${outcome.reason ?? 'user rejected'}`,
+          fix: 'Request a narrower safe test command or ask the operator to approve explicitly.',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
       }
       const res = await execContainedShell(ctx.worktreeRoot, command, timeoutMs, ctx.signal);
       return JSON.stringify(res);
@@ -430,7 +702,12 @@ export async function executeNativeTool(
       const scope = rawArgs.scope === 'company' ? 'company' : 'agent';
       const section = String(rawArgs.section ?? '') as MemorySectionHeading;
       if (!ALLOWED_MEMORY_SECTIONS.has(section)) {
-        throw new Error(`Unsupported memory section "${section}".`);
+        throw new ToolPolicyError({
+          code: 'BW_TOOL_INVALID_ARG',
+          what: `Unsupported memory section "${section}".`,
+          fix: 'Use one of: "## Architecture Decisions", "## Active Constraints", or "## Recent Context".',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
       }
       const content = String(rawArgs.content ?? '');
       await ctx.bus.appendMemory(scope, section, content, ctx.agentId);
@@ -438,7 +715,279 @@ export async function executeNativeTool(
       return JSON.stringify({ ok: true, scope, section });
     }
 
+    case 'git_status': {
+      const statusRes = await execBoundedReadGit(ctx.worktreeRoot, ['status', '--short', '--branch']);
+      return JSON.stringify({ ok: true, status: statusRes.text.trim() });
+    }
+
+    case 'git_diff': {
+      const relPathRaw = typeof rawArgs.path === 'string' && rawArgs.path.trim().length > 0 ? rawArgs.path.trim() : null;
+      const args = ['diff', '--unified=3'];
+      if (relPathRaw) {
+        const contained = safeResolve(ctx.worktreeRoot, relPathRaw);
+        const rel = path.relative(ctx.worktreeRoot, contained).replace(/\\/g, '/');
+        if (rel) args.push('--', rel);
+      }
+      const [diffRes, untrackedRes] = await Promise.all([
+        execBoundedReadGit(ctx.worktreeRoot, args, 32 * 1024),
+        execBoundedReadGit(ctx.worktreeRoot, ['ls-files', '--others', '--exclude-standard'], 4 * 1024).catch(() => ({ text: '', truncated: false })),
+      ]);
+      const untracked = untrackedRes.text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      return JSON.stringify({
+        ok: true,
+        truncated: diffRes.truncated,
+        diff: diffRes.text,
+        untrackedFiles: untracked,
+      });
+    }
+
+    case 'delete_file': {
+      const targetPath = String(rawArgs.path ?? '');
+      const safeTarget = assertMutableWorktreePath(ctx.worktreeRoot, targetPath);
+      const relNorm = path.relative(ctx.worktreeRoot, safeTarget).replace(/\\/g, '/');
+      const st = await fs.promises.lstat(safeTarget);
+      if (st.isDirectory()) {
+        throw new ToolPolicyError({
+          code: 'BW_NOT_REGULAR_FILE',
+          what: `delete_file refuses directory deletion ("${targetPath}").`,
+          fix: 'Specify an individual file path instead of a directory.',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
+      }
+      const trackedCheck = await execBoundedReadGit(ctx.worktreeRoot, ['ls-files', '--error-unmatch', relNorm], 512)
+        .then(() => 'tracked')
+        .catch(() => 'untracked');
+      const outcome = await ctx.approvalGate.requestApproval({
+        agentId: ctx.agentId,
+        action: 'destructive_write',
+        preview: `delete_file: ${relNorm} (${trackedCheck}, ${st.size}B)`,
+        cwd: ctx.worktreeRoot,
+        signal: ctx.signal,
+      });
+      if (outcome.decision === 'reject') {
+        throw new ToolPolicyError({
+          code: 'BW_APPROVAL_REJECTED',
+          what: `File deletion rejected by approval gate for "${relNorm}".`,
+          fix: 'Ask operator for confirmation or keep the file unchanged.',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
+      }
+      deleteContainedFile(ctx.worktreeRoot, targetPath);
+      ctx.onWorkspaceWrite?.();
+      return JSON.stringify({ ok: true, deleted: relNorm, trackedState: trackedCheck });
+    }
+
+    case 'create_task': {
+      const title = String(rawArgs.title ?? '').trim();
+      if (!title || title.length > 200) {
+        throw new ToolPolicyError({
+          code: 'BW_TOOL_INVALID_ARG',
+          what: 'create_task requires a title between 1 and 200 characters.',
+          fix: 'Pass a concise non-empty title string.',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
+      }
+
+      const newTask = await ctx.bus.withBoardLock(async () => {
+        const [board, roster] = await Promise.all([ctx.bus.loadBoard(), ctx.bus.loadRoster()]);
+        const caller = roster.agents.find((a) => a.agentId === ctx.agentId);
+        const callerIsLead =
+          ctx.isLeadAgent === true || Boolean(caller && findRoleTemplate(caller.roleId)?.isOrchestrator);
+        if (!callerIsLead) {
+          throw new ToolPolicyError({
+            code: 'BW_ROLE_FORBIDDEN',
+            what: `Agent "${ctx.agentId}" is not an Engineering Lead; only Lead orchestrators may call create_task.`,
+            fix: 'Send task proposals to the Lead via send_task_mail instead.',
+            recovery: { safeToRetry: false, sideEffects: 'none' },
+          });
+        }
+
+        const parentTask = ctx.taskId ? board.tasks.find((t) => t.id === ctx.taskId) : undefined;
+        const sprintId = parentTask?.sprintId;
+        if (sprintId) {
+          const sprintCount = board.tasks.filter((t) => t.sprintId === sprintId).length;
+          if (sprintCount >= MAX_TASKS_PER_SPRINT) {
+            throw new ToolPolicyError({
+              code: 'BW_SPRINT_TASK_CAP',
+              what: `Sprint "${sprintId}" reached the ${MAX_TASKS_PER_SPRINT}-task decomposition ceiling.`,
+              fix: 'Consolidate remaining steps inside existing sprint tasks.',
+              recovery: { safeToRetry: false, sideEffects: 'none' },
+            });
+          }
+        }
+
+        const taskId = rawArgs.id !== undefined && String(rawArgs.id).trim().length > 0
+          ? SafeEntityIdSchema.parse(String(rawArgs.id).trim())
+          : ctx.bus.allocateNextTaskId(board);
+        if (board.tasks.some((t) => t.id === taskId)) {
+          throw new ToolPolicyError({
+            code: 'BW_TASK_EXISTS',
+            what: `Task "${taskId}" already exists. Use update_task instead.`,
+            fix: 'Omit id to auto-allocate or update the existing task.',
+            recovery: { safeToRetry: true, sideEffects: 'none' },
+          });
+        }
+
+        const assigneeId = rawArgs.assigneeId ? SafeEntityIdSchema.parse(String(rawArgs.assigneeId).trim()) : null;
+        if (assigneeId && !roster.agents.some((a) => a.agentId === assigneeId)) {
+          throw new ToolPolicyError({
+            code: 'BW_UNKNOWN_AGENT',
+            what: `Assignee "${assigneeId}" is not hired in roster.json.`,
+            fix: 'Assign only agents present in roster.json or leave assigneeId empty.',
+            recovery: { safeToRetry: true, sideEffects: 'none' },
+          });
+        }
+        const reviewerId = rawArgs.reviewerId ? SafeEntityIdSchema.parse(String(rawArgs.reviewerId).trim()) : null;
+        if (reviewerId && !roster.agents.some((a) => a.agentId === reviewerId)) {
+          throw new ToolPolicyError({
+            code: 'BW_UNKNOWN_AGENT',
+            what: `Reviewer "${reviewerId}" is not hired in roster.json.`,
+            fix: 'Select a hired reviewerId from roster.json.',
+            recovery: { safeToRetry: true, sideEffects: 'none' },
+          });
+        }
+
+        const dependsOn = Array.isArray(rawArgs.dependsOn)
+          ? rawArgs.dependsOn.map((d) => SafeEntityIdSchema.parse(String(d).trim()))
+          : [];
+        for (const depId of dependsOn) {
+          if (!board.tasks.some((t) => t.id === depId)) {
+            throw new ToolPolicyError({
+              code: 'BW_UNKNOWN_DEPENDENCY',
+              what: `Dependency task "${depId}" does not exist.`,
+              fix: 'Reference existing board task IDs or leave dependsOn empty.',
+              recovery: { safeToRetry: true, sideEffects: 'none' },
+            });
+          }
+        }
+
+        const priority = TaskPrioritySchema.parse(rawArgs.priority ? String(rawArgs.priority) : 'P1');
+        const column = rawArgs.column === 'backlog' ? 'backlog' : 'todo';
+        const now = new Date().toISOString();
+        const candidate: BoardTask = BoardDocumentSchema.shape.tasks.element.parse({
+          id: taskId,
+          title,
+          description: String(rawArgs.description ?? title),
+          column,
+          priority,
+          assigneeId,
+          reviewerId,
+          dependsOn,
+          ...(sprintId ? { sprintId } : {}),
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        const depth = computeTaskDepth(candidate.id, [...board.tasks, candidate]);
+        if (depth > MAX_TASK_DEP_DEPTH) {
+          throw new ToolPolicyError({
+            code: 'BW_TASK_DEPTH_CAP',
+            what: `Dependency depth ${depth} exceeds maxAllowed=${MAX_TASK_DEP_DEPTH}.`,
+            fix: 'Flatten task dependencies to at most 2 sequential tiers.',
+            recovery: { safeToRetry: true, sideEffects: 'none' },
+          });
+        }
+
+        await ctx.bus.saveBoardLocked({ ...board, tasks: [...board.tasks, candidate] }, `Create task ${candidate.id}`);
+        return candidate;
+      });
+      await ctx.bus.committer.flush();
+      ctx.onBoardUpdated?.();
+      return JSON.stringify({ ok: true, task: newTask });
+    }
+
+    case 'update_task': {
+      const taskId = SafeEntityIdSchema.parse(String(rawArgs.taskId ?? '').trim());
+      const updated = await ctx.bus.withBoardLock(async () => {
+        const [board, roster] = await Promise.all([ctx.bus.loadBoard(), ctx.bus.loadRoster()]);
+        const existing = board.tasks.find((t) => t.id === taskId);
+        if (!existing) {
+          throw new ToolPolicyError({
+            code: 'BW_TASK_NOT_FOUND',
+            what: `Task "${taskId}" not found.`,
+            fix: 'Inspect .bhaaratxa/board.json via read_file to find valid task IDs.',
+            recovery: { safeToRetry: true, sideEffects: 'none' },
+          });
+        }
+
+        const caller = roster.agents.find((a) => a.agentId === ctx.agentId);
+        const callerIsLead =
+          ctx.isLeadAgent === true || Boolean(caller && findRoleTemplate(caller.roleId)?.isOrchestrator);
+        if (!callerIsLead && existing.assigneeId !== ctx.agentId) {
+          throw new ToolPolicyError({
+            code: 'BW_ROLE_FORBIDDEN',
+            what: `Agent "${ctx.agentId}" cannot mutate task "${taskId}" assigned to "${existing.assigneeId ?? 'unassigned'}".`,
+            fix: 'Only the assigned agent or Lead orchestrator may update this task.',
+            recovery: { safeToRetry: false, sideEffects: 'none' },
+          });
+        }
+
+        const nextColumn = rawArgs.column !== undefined
+          ? (['todo', 'backlog', 'review', 'blocked'].includes(String(rawArgs.column))
+              ? (String(rawArgs.column) as BoardTask['column'])
+              : (() => {
+                  throw new ToolPolicyError({
+                    code: 'BW_COLUMN_FORBIDDEN',
+                    what: 'update_task allows only todo, backlog, review, or blocked (operator owns done via Merge).',
+                    fix: 'Move finished work to "review" and request operator merge.',
+                    recovery: { safeToRetry: true, sideEffects: 'none' },
+                  });
+                })())
+          : existing.column;
+        const assigneeId = rawArgs.assigneeId !== undefined
+          ? (rawArgs.assigneeId === null || String(rawArgs.assigneeId).trim() === ''
+              ? null
+              : SafeEntityIdSchema.parse(String(rawArgs.assigneeId).trim()))
+          : existing.assigneeId;
+        if (assigneeId && !roster.agents.some((a) => a.agentId === assigneeId)) {
+          throw new ToolPolicyError({
+            code: 'BW_UNKNOWN_AGENT',
+            what: `Assignee "${assigneeId}" is not hired in roster.json.`,
+            fix: 'Assign only agents present in roster.json.',
+            recovery: { safeToRetry: true, sideEffects: 'none' },
+          });
+        }
+        const reviewerId = rawArgs.reviewerId !== undefined
+          ? (rawArgs.reviewerId === null || String(rawArgs.reviewerId).trim() === ''
+              ? null
+              : SafeEntityIdSchema.parse(String(rawArgs.reviewerId).trim()))
+          : existing.reviewerId;
+        if (reviewerId && !roster.agents.some((a) => a.agentId === reviewerId)) {
+          throw new ToolPolicyError({
+            code: 'BW_UNKNOWN_AGENT',
+            what: `Reviewer "${reviewerId}" is not hired in roster.json.`,
+            fix: 'Pick a hired reviewerId from roster.json.',
+            recovery: { safeToRetry: true, sideEffects: 'none' },
+          });
+        }
+
+        const priority = rawArgs.priority !== undefined ? TaskPrioritySchema.parse(String(rawArgs.priority)) : existing.priority;
+        const appendNote = typeof rawArgs.appendNote === 'string' ? rawArgs.appendNote.trim() : '';
+        const nextTask = BoardDocumentSchema.shape.tasks.element.parse({
+          ...existing,
+          column: nextColumn,
+          assigneeId,
+          reviewerId,
+          priority,
+          description: appendNote ? `${existing.description}\n\n[${ctx.agentId}] ${appendNote}` : existing.description,
+          updatedAt: new Date().toISOString(),
+        });
+
+        const nextTasks = board.tasks.map((t) => (t.id === nextTask.id ? nextTask : t));
+        await ctx.bus.saveBoardLocked({ ...board, tasks: nextTasks }, `Update task ${nextTask.id}`);
+        return nextTask;
+      });
+      await ctx.bus.committer.flush();
+      ctx.onBoardUpdated?.();
+      return JSON.stringify({ ok: true, task: updated });
+    }
+
     default:
-      throw new Error(`Unknown sandbox tool "${toolName}".`);
+      throw new ToolPolicyError({
+        code: 'BW_UNKNOWN_TOOL',
+        what: `Unknown sandbox tool "${toolName}".`,
+        fix: 'Invoke only declared NATIVE_AGENT_TOOLS functions.',
+        recovery: { safeToRetry: true, sideEffects: 'none' },
+      });
   }
 }

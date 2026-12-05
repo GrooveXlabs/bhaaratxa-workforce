@@ -1,10 +1,10 @@
 {
   "name": "bhaaratxa-workforce",
-  "version": "0.2.2",
-  "description": "Bhaaratxa Workforce — Proprietary Commercial Desktop & Web AI Office",
+  "version": "0.3.0",
+  "description": "Bhaaratxa Workforce — Open-Core Autonomous Multi-Agent Engineering Studio & Terminal CLI",
   "private": true,
-  "license": "UNLICENSED",
-  "copyright": "Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved. Proprietary & Confidential.",
+  "license": "Apache-2.0",
+  "copyright": "Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.",
   "author": "Bhaaratxa Technologies Private Limited",
   "homepage": "https://bhaaratxa.com",
   "repository": {
@@ -21,7 +21,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p apps/web-launch/tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "build": "electron-vite build && vite build --config vite.cli.config.ts",
@@ -31,12 +31,14 @@
     "demo": "tsx --tsconfig tsconfig.node.json src/main/demo/sprintSim.ts",
     "audit:cleanroom": "tsx --tsconfig tsconfig.node.json scripts/clean-room-audit.ts",
     "audit:ci": "tsx --tsconfig tsconfig.node.json scripts/clean-room-audit.ts --allow-missing-target",
-    "dist:win": "npm run build && electron-builder --win --x64"
+    "notices": "node scripts/generate-notices.mjs",
+    "dist:win": "npm run notices && npm run build && electron-builder --win --x64"
   },
   "dependencies": {
     "@noble/ed25519": "3.2.0",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
+    "electron-updater": "6.8.11",
     "node-pty": "1.1.0",
     "pixi.js": "8.23.0",
     "react": "19.3.1",

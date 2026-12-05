@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import React, { useState } from 'react';
 import { useWorkforceStore } from '../store/workforceStore';
@@ -167,13 +165,20 @@ export const WorkspaceMemoryView: React.FC = () => {
 export const SystemPreflightView: React.FC = () => {
   const {
     preflight,
+    cliPathStatus,
     configuredSecrets,
     licenseStatus,
     workspaceInfo,
+    osConfig,
+    updateStatus,
     totalSessionWorkTokens,
     totalSessionUsd,
     setSettingsModalOpen,
     pickWorkspace,
+    exportDiagnosticBundle,
+    checkForUpdates,
+    setUpdatePrefs,
+    installCliToPath,
   } = useWorkforceStore();
 
   const checkRows = preflight
@@ -186,20 +191,65 @@ export const SystemPreflightView: React.FC = () => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      {updateStatus && updateStatus.status === 'available' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="bw-panel"
+          style={{
+            padding: 12,
+            borderColor: 'rgba(59,130,246,0.45)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+            fontSize: 12,
+          }}
+        >
+          <span>
+            Update available: <strong>v{updateStatus.version}</strong> ({updateStatus.prerelease ? 'pre-release' : 'stable'}).{' '}
+            {updateStatus.releaseUrl ? (
+              <a href={updateStatus.releaseUrl} target="_blank" rel="noreferrer" style={{ color: '#93C5FD' }}>
+                View GitHub Release →
+              </a>
+            ) : (
+              updateStatus.detail
+            )}
+          </span>
+          {updateStatus.version && (
+            <button
+              type="button"
+              className="bw-btn"
+              style={{ fontSize: 11, padding: '3px 8px' }}
+              onClick={() => void setUpdatePrefs({ skippedUpdateVersion: updateStatus.version })}
+            >
+              Skip v{updateStatus.version}
+            </button>
+          )}
+        </div>
+      )}
+
       <section className="bw-panel" style={{ padding: 14 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
           <div>
             <div style={{ fontSize: 13, fontWeight: 600 }}>Environment &amp; Binary Preflight Diagnostics</div>
             <div style={{ fontSize: 11, color: 'var(--bw-text-muted)' }}>
               Active Workspace: {workspaceInfo?.workspaceRoot ?? 'Initializing'}
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button type="button" className="bw-btn" onClick={() => void pickWorkspace()}>
               Open Repo…
             </button>
+            <button type="button" className="bw-btn" onClick={() => void exportDiagnosticBundle()}>
+              Export Diagnostics…
+            </button>
+            <button type="button" className="bw-btn" onClick={() => void checkForUpdates(true)}>
+              Check Updates
+            </button>
             <button type="button" className="bw-btn bw-btn-primary" onClick={() => setSettingsModalOpen(true)}>
-              Keys &amp; License Vault
+              API Keys &amp; Settings
             </button>
           </div>
         </div>
@@ -263,9 +313,47 @@ export const SystemPreflightView: React.FC = () => {
             }}
           >
             <div style={{ minWidth: 0, flex: '1 1 0%' }}>
-              <div style={{ fontWeight: 500 }}>OS Encrypted Key Vault (safeStorage) &amp; Commercial Tier</div>
+              <div style={{ fontWeight: 500 }}>Terminal CLI (`bw` via Packaged Electron Node Runtime)</div>
               <div style={{ fontSize: 11, fontFamily: 'var(--bw-font-mono)', color: 'var(--bw-text-muted)', marginTop: 2, overflowWrap: 'anywhere' }}>
-                {configuredSecrets.length} provider key(s) saved · Tier {licenseStatus.tier.toUpperCase()} · Session {totalSessionWorkTokens.toLocaleString()} tok (${totalSessionUsd.toFixed(4)})
+                {cliPathStatus?.detail ?? 'Register bw on User PATH to invoke bw sprint and bw ask directly from terminal.'}
+              </div>
+            </div>
+            {cliPathStatus?.supported && !cliPathStatus.onPath && cliPathStatus.cliEntryExists ? (
+              <button type="button" className="bw-btn" style={{ flexShrink: 0 }} onClick={() => void installCliToPath()}>
+                Add bw to PATH
+              </button>
+            ) : (
+              <span
+                className="bw-badge"
+                style={{
+                  flexShrink: 0,
+                  whiteSpace: 'nowrap',
+                  color: cliPathStatus?.onPath ? '#34D399' : '#FCD34D',
+                  borderColor: cliPathStatus?.onPath ? 'rgba(16,185,129,0.4)' : 'rgba(245,158,11,0.4)',
+                }}
+              >
+                {cliPathStatus?.onPath ? 'ON PATH' : cliPathStatus?.cliEntryExists ? 'NOT ON PATH' : 'BUILD CLI'}
+              </span>
+            )}
+          </div>
+
+          <div
+            style={{
+              padding: 10,
+              borderRadius: 5,
+              border: '1px solid var(--bw-border)',
+              background: '#09090B',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 12,
+              fontSize: 12,
+            }}
+          >
+            <div style={{ minWidth: 0, flex: '1 1 0%' }}>
+              <div style={{ fontWeight: 500 }}>OS Encrypted Key Vault (safeStorage) &amp; Open-Core Edition</div>
+              <div style={{ fontSize: 11, fontFamily: 'var(--bw-font-mono)', color: 'var(--bw-text-muted)', marginTop: 2, overflowWrap: 'anywhere' }}>
+                {configuredSecrets.length} provider key(s) saved · Tier {licenseStatus.tier.toUpperCase()} · OS Consent {osConfig?.executionConsentAccepted ? 'YES' : 'NO'} · Session {totalSessionWorkTokens.toLocaleString()} tok (${totalSessionUsd.toFixed(4)})
               </div>
             </div>
             <span className="bw-badge" style={{ flexShrink: 0, whiteSpace: 'nowrap', color: preflight?.safeStorageAvailable ? '#34D399' : '#FCD34D' }}>

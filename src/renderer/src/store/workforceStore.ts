@@ -1,20 +1,27 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import { create } from 'zustand';
 import type { AgentRosterEntry, BoardDocument, ProviderId } from '@shared/busTypes';
 import type { AgentActivityEvent, GuardTier, PermissionAction, PermissionDecision } from '@shared/events';
 import {
   formatIpcError,
+  type CliPathStatus,
   type ConfiguredSecretSummary,
   type CorruptRecoveredNotice,
+  type DiagnosticBundleResult,
+  type DispatchSprintGoalInput,
   type DispatchTaskInput,
   type HireAgentInput,
+  type OsConfigState,
   type PreflightReport,
+  type ProviderConnectionTestResult,
+  type SprintGoalResult,
+  type TestProviderConnectionInput,
+  type UpdateStatusNotice,
   type UpsertTaskInput,
   type WorkspaceInfo,
+  type WorktreeDiffSummary,
   type WorktreeMergeResult,
   type WindowBhaaratxaApi,
 } from '@shared/ipc';
@@ -54,7 +61,13 @@ export interface WorkforceStoreState {
   configuredSecrets: ConfiguredSecretSummary[];
   licenseStatus: LicenseValidationResult;
   preflight: PreflightReport | null;
+  cliPathStatus: CliPathStatus | null;
   workspaceInfo: WorkspaceInfo | null;
+  osConfig: OsConfigState | null;
+  updateStatus: UpdateStatusNotice | null;
+  activeSprintId: string | null;
+  sprintBusy: boolean;
+  providerTests: Partial<Record<ProviderId, ProviderConnectionTestResult>>;
   runningTaskIds: string[];
   corruptNotice: CorruptRecoveredNotice | null;
   selectedAgentId: string | null;
@@ -85,6 +98,7 @@ export interface WorkforceStoreState {
   dismissActionNotice: () => void;
   clearLicenseError: () => void;
   clearBoardError: () => void;
+  setUpdateStatus: (notice: UpdateStatusNotice | null) => void;
 
   hydrateFromBridge: (bridge?: WindowBhaaratxaApi) => Promise<void>;
   applyWorkspaceChanged: (info: WorkspaceInfo, bridge?: WindowBhaaratxaApi) => Promise<void>;
@@ -99,6 +113,11 @@ export interface WorkforceStoreState {
   upsertTask: (input: UpsertTaskInput, bridge?: WindowBhaaratxaApi) => Promise<void>;
   deleteTask: (taskId: string, bridge?: WindowBhaaratxaApi) => Promise<void>;
   dispatchTask: (input: DispatchTaskInput, bridge?: WindowBhaaratxaApi) => Promise<void>;
+  dispatchSprintGoal: (input: DispatchSprintGoalInput, bridge?: WindowBhaaratxaApi) => Promise<SprintGoalResult | null>;
+  cancelSprint: (sprintId: string, bridge?: WindowBhaaratxaApi) => Promise<void>;
+  getSprintDiff: (sprintId: string, bridge?: WindowBhaaratxaApi) => Promise<WorktreeDiffSummary | null>;
+  mergeSprint: (sprintId: string, targetBranch?: string, bridge?: WindowBhaaratxaApi) => Promise<WorktreeMergeResult | null>;
+  discardSprint: (sprintId: string, bridge?: WindowBhaaratxaApi) => Promise<void>;
   mergeWorktree: (taskId: string, targetBranch?: string, bridge?: WindowBhaaratxaApi) => Promise<WorktreeMergeResult | null>;
   discardWorktree: (taskId: string, bridge?: WindowBhaaratxaApi) => Promise<void>;
   seedGuidedDemo: (bridge?: WindowBhaaratxaApi) => Promise<void>;
@@ -108,7 +127,17 @@ export interface WorkforceStoreState {
   resolveApproval: (requestId: string, decision: PermissionDecision, reason?: string, bridge?: WindowBhaaratxaApi) => Promise<void>;
   resetBreaker: (agentId: string, bridge?: WindowBhaaratxaApi) => Promise<void>;
   saveProviderKey: (provider: ProviderId, apiKey: string, bridge?: WindowBhaaratxaApi) => Promise<void>;
+  clearProviderKey: (provider: ProviderId, bridge?: WindowBhaaratxaApi) => Promise<void>;
+  testProviderConnection: (input: TestProviderConnectionInput, bridge?: WindowBhaaratxaApi) => Promise<ProviderConnectionTestResult | null>;
+  exportDiagnosticBundle: (bridge?: WindowBhaaratxaApi) => Promise<DiagnosticBundleResult | null>;
+  setExecutionConsent: (accepted: boolean, bridge?: WindowBhaaratxaApi) => Promise<void>;
+  setRepoTrust: (trusted: boolean, bridge?: WindowBhaaratxaApi) => Promise<void>;
+  setUpdatePrefs: (prefs: { allowPrerelease?: boolean; skippedUpdateVersion?: string | null }, bridge?: WindowBhaaratxaApi) => Promise<void>;
+  checkForUpdates: (manual?: boolean, bridge?: WindowBhaaratxaApi) => Promise<UpdateStatusNotice | null>;
+  refreshCliPathStatus: (bridge?: WindowBhaaratxaApi) => Promise<CliPathStatus | null>;
+  installCliToPath: (bridge?: WindowBhaaratxaApi) => Promise<CliPathStatus | null>;
   applyLicenseEnvelope: (rawEnvelope: string, bridge?: WindowBhaaratxaApi) => Promise<void>;
+  clearLicenseEnvelope: (bridge?: WindowBhaaratxaApi) => Promise<void>;
 }
 
 const xtermDimsRegistry = new Map<string, { cols: number; rows: number }>();
@@ -184,7 +213,13 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
     reason: 'none',
   },
   preflight: null,
+  cliPathStatus: null,
   workspaceInfo: null,
+  osConfig: null,
+  updateStatus: null,
+  activeSprintId: null,
+  sprintBusy: false,
+  providerTests: {},
   runningTaskIds: [],
   corruptNotice: null,
   selectedAgentId: null,
@@ -219,13 +254,18 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
   dismissActionNotice: () => set({ lastActionNotice: null }),
   clearLicenseError: () => set({ licenseError: null }),
   clearBoardError: () => set({ boardError: null }),
+  setUpdateStatus: (updateStatus) => set({ updateStatus }),
   setBoard: (board) =>
-    set((state) => ({
-      board,
-      runningTaskIds: state.runningTaskIds.filter((id) =>
-        board.tasks.some((t) => t.id === id && t.column === 'in_progress'),
-      ),
-    })),
+    set((state) => {
+      const sprintTask = [...board.tasks].reverse().find((t) => Boolean(t.sprintId) && t.column !== 'done');
+      return {
+        board,
+        activeSprintId: sprintTask?.sprintId ?? state.activeSprintId,
+        runningTaskIds: state.runningTaskIds.filter((id) =>
+          board.tasks.some((t) => t.id === id && t.column === 'in_progress'),
+        ),
+      };
+    }),
   setCorruptNotice: (corruptNotice) => set({ corruptNotice }),
 
   hydrateFromBridge: async (explicitBridge) => {
@@ -238,30 +278,39 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
     if (preflight) {
       set({ preflight });
     }
+    const cliPathStatus = await api.getCliPathStatus?.().catch(() => null);
+    if (cliPathStatus) {
+      set({ cliPathStatus });
+    }
     const results = await Promise.allSettled([
       api.getBoard(),
       api.listRoster(),
       api.getLicenseStatus(),
       api.listConfiguredKeys(),
       api.getWorkspaceInfo(),
+      api.getOsConfigState(),
     ]);
-    const [boardRes, rosterRes, licRes, keysRes, infoRes] = results;
-    set((state) => ({
-      hydrated: true,
-      board: boardRes.status === 'fulfilled' ? boardRes.value : state.board,
-      roster: rosterRes.status === 'fulfilled' ? rosterRes.value : state.roster,
-      licenseStatus: licRes.status === 'fulfilled' ? licRes.value : state.licenseStatus,
-      configuredSecrets: keysRes.status === 'fulfilled' ? keysRes.value : state.configuredSecrets,
-      workspaceInfo: infoRes.status === 'fulfilled' ? infoRes.value : state.workspaceInfo,
-      runningTaskIds: infoRes.status === 'fulfilled' ? infoRes.value.runningTaskIds : state.runningTaskIds,
-      boardError:
-        preflight?.startupError ??
-        (boardRes.status === 'rejected'
-          ? boardRes.reason instanceof Error
-            ? boardRes.reason.message
-            : String(boardRes.reason)
-          : state.boardError),
-    }));
+    const [boardRes, rosterRes, licRes, keysRes, infoRes, osCfgRes] = results;
+    set((state) => {
+      const nextBoard = boardRes.status === 'fulfilled' ? boardRes.value : state.board;
+      const sprintTask = [...nextBoard.tasks].reverse().find((t) => Boolean(t.sprintId) && t.column !== 'done');
+      return {
+        hydrated: true,
+        board: nextBoard,
+        roster: rosterRes.status === 'fulfilled' ? rosterRes.value : state.roster,
+        licenseStatus: licRes.status === 'fulfilled' ? licRes.value : state.licenseStatus,
+        configuredSecrets: keysRes.status === 'fulfilled' ? keysRes.value : state.configuredSecrets,
+        workspaceInfo: infoRes.status === 'fulfilled' ? infoRes.value : state.workspaceInfo,
+        osConfig: osCfgRes.status === 'fulfilled' ? osCfgRes.value : state.osConfig,
+        activeSprintId: sprintTask?.sprintId ?? state.activeSprintId,
+        runningTaskIds: infoRes.status === 'fulfilled' ? infoRes.value.runningTaskIds : state.runningTaskIds,
+        boardError:
+          preflight?.startupError ??
+          (boardRes.status === 'rejected'
+            ? formatIpcError(boardRes.reason)
+            : state.boardError),
+      };
+    });
   },
 
   applyWorkspaceChanged: async (workspaceInfo, explicitBridge) => {
@@ -484,9 +533,13 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
   upsertTask: async (input, explicitBridge) => {
     const api = getBridge(explicitBridge);
     if (!api) return;
-    await api.upsertTask(input);
-    const board = await api.getBoard();
-    set({ board, boardError: null });
+    try {
+      await api.upsertTask(input);
+      const board = await api.getBoard();
+      set({ board, boardError: null });
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+    }
   },
 
   deleteTask: async (taskId, explicitBridge) => {
@@ -517,6 +570,113 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
         selectedAgentId: result.agentId,
         inspectorOpen: true,
       }));
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+    }
+  },
+
+  dispatchSprintGoal: async (input, explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return null;
+    set({ sprintBusy: true, boardError: null, lastActionNotice: null });
+    try {
+      const res = await api.dispatchSprintGoal(input);
+      const [board, roster, info] = await Promise.all([
+        api.getBoard(),
+        api.listRoster(),
+        api.getWorkspaceInfo(),
+      ]);
+      set({
+        board,
+        roster,
+        workspaceInfo: info,
+        runningTaskIds: info.runningTaskIds,
+        activeSprintId: res.sprintId,
+        sprintBusy: false,
+        selectedAgentId: res.leadAgentId,
+        inspectorOpen: true,
+        lastActionNotice: `Sprint ${res.sprintId} dispatched to @${res.leadAgentId} on ${res.dispatched.branchName}.`,
+      });
+      return res;
+    } catch (err) {
+      set({ sprintBusy: false, boardError: formatIpcError(err) });
+      return null;
+    }
+  },
+
+  cancelSprint: async (sprintId, explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return;
+    set({ boardError: null });
+    try {
+      const stoppedCount = await api.cancelSprint(sprintId);
+      const [board, info] = await Promise.all([api.getBoard(), api.getWorkspaceInfo()]);
+      set({
+        board,
+        workspaceInfo: info,
+        runningTaskIds: info.runningTaskIds,
+        lastActionNotice: `Cancelled sprint ${sprintId} (${stoppedCount} running task${stoppedCount === 1 ? '' : 's'} halted cleanly).`,
+      });
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+    }
+  },
+
+  getSprintDiff: async (sprintId, explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return null;
+    try {
+      return await api.getSprintDiff(sprintId);
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+      return null;
+    }
+  },
+
+  mergeSprint: async (sprintId, targetBranch, explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return null;
+    set({ boardError: null, lastActionNotice: null });
+    try {
+      const res = await api.mergeSprint({ sprintId, ...(targetBranch ? { targetBranch } : {}) });
+      const [board, info] = await Promise.all([api.getBoard(), api.getWorkspaceInfo()]);
+      if (res.merged) {
+        set({
+          board,
+          workspaceInfo: info,
+          runningTaskIds: info.runningTaskIds,
+          activeSprintId: null,
+          lastActionNotice: `Merged ${res.branchName} into ${res.targetBranch} cleanly.`,
+        });
+      } else {
+        const conflictHint = res.conflictFiles?.length ? ` Conflicts: ${res.conflictFiles.join(', ')}` : '';
+        set({
+          board,
+          workspaceInfo: info,
+          boardError: `${res.reason ?? `Sprint merge failed for ${sprintId}.`}${conflictHint}`,
+        });
+      }
+      return res;
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+      return null;
+    }
+  },
+
+  discardSprint: async (sprintId, explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return;
+    set({ boardError: null, lastActionNotice: null });
+    try {
+      const res = await api.discardSprint(sprintId);
+      const [board, info] = await Promise.all([api.getBoard(), api.getWorkspaceInfo()]);
+      set({
+        board,
+        workspaceInfo: info,
+        runningTaskIds: info.runningTaskIds,
+        activeSprintId: null,
+        lastActionNotice: `Discarded sprint branch ${res.branchName}.`,
+      });
     } catch (err) {
       set({ boardError: formatIpcError(err) });
     }
@@ -622,47 +782,220 @@ export const useWorkforceStore = create<WorkforceStoreState>((set) => ({
   resolveQuestion: async (taskId, questionId, answer, explicitBridge) => {
     const api = getBridge(explicitBridge);
     if (!api) return;
-    await api.resolveHumanQuestion(taskId, questionId, answer);
-    const board = await api.getBoard();
-    set({ board });
+    try {
+      await api.resolveHumanQuestion(taskId, questionId, answer);
+      const board = await api.getBoard();
+      set({ board, boardError: null });
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+    }
   },
 
   resolveApproval: async (requestId, decision, reason, explicitBridge) => {
     const api = getBridge(explicitBridge);
     if (!api) return;
-    await api.resolveApproval({ requestId, decision, ...(reason ? { reason } : {}) });
-    set((state) => ({
-      pendingApprovals: state.pendingApprovals.filter((p) => p.requestId !== requestId),
-    }));
+    try {
+      await api.resolveApproval({ requestId, decision, ...(reason ? { reason } : {}) });
+      set((state) => ({
+        pendingApprovals: state.pendingApprovals.filter((p) => p.requestId !== requestId),
+      }));
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+    }
   },
 
   resetBreaker: async (agentId, explicitBridge) => {
     const api = getBridge(explicitBridge);
     if (!api) return;
-    const tier = await api.resetBreaker(agentId);
-    set((state) => {
-      const existing = state.agentStreams[agentId] ?? EMPTY_STREAM;
-      return {
-        agentStreams: {
-          ...state.agentStreams,
-          [agentId]: { ...existing, breakerTier: tier },
-        },
-      };
-    });
+    try {
+      const tier = await api.resetBreaker(agentId);
+      set((state) => {
+        const existing = state.agentStreams[agentId] ?? EMPTY_STREAM;
+        return {
+          agentStreams: {
+            ...state.agentStreams,
+            [agentId]: { ...existing, breakerTier: tier },
+          },
+        };
+      });
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+    }
   },
 
   saveProviderKey: async (provider, apiKey, explicitBridge) => {
     const api = getBridge(explicitBridge);
     if (!api) return;
-    await api.setProviderKey({ provider, apiKey });
-    const configuredSecrets = await api.listConfiguredKeys();
-    set({ configuredSecrets });
+    try {
+      await api.setProviderKey({ provider, apiKey });
+      const configuredSecrets = await api.listConfiguredKeys();
+      set({ configuredSecrets, boardError: null });
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+    }
+  },
+
+  clearProviderKey: async (provider, explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return;
+    try {
+      await api.clearProviderKey(provider);
+      const configuredSecrets = await api.listConfiguredKeys();
+      set((state) => {
+        const nextTests = { ...state.providerTests };
+        delete nextTests[provider];
+        return { configuredSecrets, providerTests: nextTests };
+      });
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+    }
+  },
+
+  testProviderConnection: async (input, explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return null;
+    try {
+      const result = await api.testProviderConnection(input);
+      set((state) => ({
+        providerTests: { ...state.providerTests, [input.provider]: result },
+      }));
+      return result;
+    } catch (err) {
+      const fallback: ProviderConnectionTestResult = {
+        ok: false,
+        provider: input.provider,
+        model: input.model ?? 'default',
+        latencyMs: 0,
+        detail: formatIpcError(err),
+        code: 'BW_PROVIDER_TEST_FAILED',
+      };
+      set((state) => ({
+        providerTests: { ...state.providerTests, [input.provider]: fallback },
+      }));
+      return fallback;
+    }
+  },
+
+  exportDiagnosticBundle: async (explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return null;
+    try {
+      const result = await api.exportDiagnosticBundle();
+      if (!result.cancelled) {
+        set({
+          lastActionNotice: `Exported redacted diagnostics (${result.bytes.toLocaleString()} bytes, ${result.redactedCount} secret strings masked) to ${result.filePath}.`,
+        });
+      }
+      return result;
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+      return null;
+    }
+  },
+
+  setExecutionConsent: async (accepted, explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return;
+    try {
+      const osConfig = await api.setExecutionConsent(accepted);
+      set({
+        osConfig,
+        boardError: null,
+        lastActionNotice: accepted ? 'OS execution consent recorded.' : 'OS execution consent revoked.',
+      });
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+    }
+  },
+
+  setRepoTrust: async (trusted, explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return;
+    try {
+      const osConfig = await api.setRepoTrust(trusted);
+      set({ osConfig, boardError: null });
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+    }
+  },
+
+  setUpdatePrefs: async (prefs, explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return;
+    try {
+      const osConfig = await api.setUpdatePrefs(prefs);
+      set({ osConfig, boardError: null });
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+    }
+  },
+
+  checkForUpdates: async (manual = true, explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return null;
+    try {
+      const updateStatus = await api.checkForUpdates(manual);
+      set({ updateStatus });
+      return updateStatus;
+    } catch (err) {
+      const notice: UpdateStatusNotice = { status: 'error', detail: formatIpcError(err) };
+      set({ updateStatus: notice });
+      return notice;
+    }
+  },
+
+  refreshCliPathStatus: async (explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api || typeof api.getCliPathStatus !== 'function') return null;
+    try {
+      const cliPathStatus = await api.getCliPathStatus();
+      set({ cliPathStatus });
+      return cliPathStatus;
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+      return null;
+    }
+  },
+
+  installCliToPath: async (explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api || typeof api.installCliToPath !== 'function') return null;
+    try {
+      const cliPathStatus = await api.installCliToPath();
+      set({
+        cliPathStatus,
+        boardError: null,
+        lastActionNotice: cliPathStatus.detail,
+      });
+      return cliPathStatus;
+    } catch (err) {
+      set({ boardError: formatIpcError(err) });
+      return null;
+    }
   },
 
   applyLicenseEnvelope: async (rawEnvelope, explicitBridge) => {
     const api = getBridge(explicitBridge);
     if (!api) return;
-    const licenseStatus = await api.setLicenseEnvelope(rawEnvelope);
-    set({ licenseStatus, licenseError: null });
+    try {
+      const licenseStatus = await api.setLicenseEnvelope(rawEnvelope);
+      set({
+        licenseStatus,
+        licenseError: licenseStatus.valid ? null : `License rejected (${licenseStatus.reason})`,
+      });
+    } catch (err) {
+      set({ licenseError: formatIpcError(err) });
+    }
+  },
+
+  clearLicenseEnvelope: async (explicitBridge) => {
+    const api = getBridge(explicitBridge);
+    if (!api) return;
+    try {
+      const licenseStatus = await api.clearLicenseEnvelope();
+      set({ licenseStatus, licenseError: null });
+    } catch (err) {
+      set({ licenseError: formatIpcError(err) });
+    }
   },
 }));

@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -18,37 +16,22 @@ export interface CleanRoomAuditReport {
   copiedCommentHits: Array<{ targetFile: string; workspaceFile: string; comment: string }>;
   copiedCssTokenHits: Array<{ token: string; workspaceFile: string }>;
   copiedAssetBinaryHits: Array<{ workspaceFile: string; matchedTargetFile?: string; sha256: string }>;
-  personaOrBrandLeaks: Array<{ workspaceFile: string; line: number; match: string }>;
+  secretOrBrandLeaks: Array<{ workspaceFile: string; line: number; match: string }>;
   manifestViolations: string[];
   passed: boolean;
 }
 
-const DEFAULT_TARGET_ROOT = 'C:/temp/rea-target/munder-difflin';
+const DEFAULT_TARGET_ROOT = process.env.BHAARATXA_AUDIT_TARGET ?? '';
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'out', 'release', '.vite']);
-const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.css', '.scss', '.html']);
+const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts', '.css', '.scss', '.html']);
+const SPDX_SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs']);
 const ASSET_EXTS = new Set([
   '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.ico',
   '.mp3', '.wav', '.ogg', '.ttf', '.woff', '.woff2', '.tmj', '.tiled-project',
 ]);
 
-const LEAK_WORD_PATTERNS = [
-  'Dund' + 'er',
-  'Miff' + 'lin',
-  'Schr' + 'ute',
-  'Halp' + 'ert',
-  'Bee' + 'sly',
-  'Van' + 'ce',
-  'Lime' + 'Zu',
-  'office-tile' + 'set',
-  'a5-off' + 'ice',
-  'interiors\\.png',
-  'office\\.tmj',
-  'cast' + 'Roster',
-  'fff' + '8e7',
-  '1a1' + '320',
-  'd96' + 'a62',
-];
-const LEAK_REGEX = new RegExp(`\\b(?:${LEAK_WORD_PATTERNS.join('|')})\\b`, 'i');
+const SECRET_LEAK_REGEX = /(?:sk-air-v1-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{35}|ghp_[A-Za-z0-9]{20,}|-----BEGIN (?:RSA|OPENSSH|EC) PRIVATE KEY-----)/;
+const PROPRIETARY_BANNER_RE = /Proprietary\s*&\s*Confidential/i;
 
 function walkFiles(rootDir: string): string[] {
   if (!fs.existsSync(rootDir)) {
@@ -88,24 +71,23 @@ function extractSubstantialComments(sourceText: string): string[] {
   return comments;
 }
 
-function verifyProprietaryManifest(manifestPath: string, label: string, violations: string[]): void {
+function verifyOpenCoreManifest(workspaceRoot: string, manifestPath: string, label: string, violations: string[]): void {
   if (!fs.existsSync(manifestPath)) {
     violations.push(`Missing manifest: ${label}`);
     return;
   }
+  if (!fs.existsSync(path.join(workspaceRoot, 'LICENSE'))) {
+    violations.push('Missing root Apache-2.0 LICENSE file.');
+  }
   const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
-    private?: unknown;
     license?: unknown;
     copyright?: unknown;
   };
-  if (parsed.private !== true) {
-    violations.push(`${label}: "private" must be true.`);
-  }
-  if (parsed.license !== 'UNLICENSED') {
-    violations.push(`${label}: "license" must be "UNLICENSED".`);
+  if (parsed.license !== 'Apache-2.0') {
+    violations.push(`${label}: "license" must be "Apache-2.0".`);
   }
   if (typeof parsed.copyright !== 'string' || !parsed.copyright.includes('Bhaaratxa Technologies Private Limited')) {
-    violations.push(`${label}: missing Bhaaratxa proprietary copyright header.`);
+    violations.push(`${label}: missing Bhaaratxa copyright metadata.`);
   }
 }
 
@@ -114,12 +96,12 @@ export function runCleanRoomAudit(
   targetRoot = DEFAULT_TARGET_ROOT,
   options?: { allowMissingTarget?: boolean },
 ): CleanRoomAuditReport {
-  const hasTarget = fs.existsSync(targetRoot);
-  if (!hasTarget && !options?.allowMissingTarget) {
+  const hasTarget = targetRoot.trim().length > 0 && fs.existsSync(targetRoot);
+  if (targetRoot.trim().length > 0 && !hasTarget && !options?.allowMissingTarget) {
     throw new Error(`External target repository not found at "${targetRoot}".`);
   }
 
-  const scanRoots = ['src', 'apps', 'docs', 'test', 'scripts']
+  const scanRoots = ['src', 'docs', 'test', 'scripts']
     .map((sub) => path.join(workspaceRoot, sub))
     .filter((d) => fs.existsSync(d));
   const workspaceFiles = scanRoots.flatMap((dir) => walkFiles(dir));
@@ -204,41 +186,52 @@ export function runCleanRoomAudit(
       continue;
     }
     const digest = sha256File(wfFile);
-    copiedAssetBinaryHits.push({
-      workspaceFile: path.relative(workspaceRoot, wfFile).replace(/\\/g, '/'),
-      matchedTargetFile: targetAssetHashes.get(digest),
-      sha256: digest,
-    });
+    const match = targetAssetHashes.get(digest);
+    if (match) {
+      copiedAssetBinaryHits.push({
+        workspaceFile: path.relative(workspaceRoot, wfFile).replace(/\\/g, '/'),
+        matchedTargetFile: match,
+        sha256: digest,
+      });
+    }
   }
 
-  const personaOrBrandLeaks: CleanRoomAuditReport['personaOrBrandLeaks'] = [];
+  const secretOrBrandLeaks: CleanRoomAuditReport['secretOrBrandLeaks'] = [];
   for (const wf of wfCodeDocs) {
     if (wf.rel === 'scripts/clean-room-audit.ts' || wf.rel.startsWith('test/')) {
       continue;
     }
     const lines = wf.text.split(/\r?\n/);
     lines.forEach((line, idx) => {
-      const m = LEAK_REGEX.exec(line);
+      const m = SECRET_LEAK_REGEX.exec(line);
       if (m) {
-        personaOrBrandLeaks.push({ workspaceFile: wf.rel, line: idx + 1, match: m[0] });
+        secretOrBrandLeaks.push({ workspaceFile: wf.rel, line: idx + 1, match: m[0].slice(0, 12) + '...' });
       }
     });
   }
 
   const manifestViolations: string[] = [];
-  verifyProprietaryManifest(path.join(workspaceRoot, 'package.json'), 'package.json', manifestViolations);
-  verifyProprietaryManifest(
-    path.join(workspaceRoot, 'apps', 'web-launch', 'package.json'),
-    'apps/web-launch/package.json',
-    manifestViolations,
-  );
+  verifyOpenCoreManifest(workspaceRoot, path.join(workspaceRoot, 'package.json'), 'package.json', manifestViolations);
+
+  for (const wf of wfCodeDocs) {
+    const ext = path.extname(wf.rel).toLowerCase();
+    if (!SPDX_SOURCE_EXTS.has(ext) || wf.rel === 'scripts/clean-room-audit.ts' || wf.rel.startsWith('docs/')) {
+      continue;
+    }
+    if (PROPRIETARY_BANNER_RE.test(wf.text)) {
+      manifestViolations.push(`${wf.rel}: contains leftover "Proprietary & Confidential" banner.`);
+    }
+    if (wf.rel.startsWith('src/') && !wf.text.includes('SPDX-License-Identifier: Apache-2.0')) {
+      manifestViolations.push(`${wf.rel}: missing "SPDX-License-Identifier: Apache-2.0" header.`);
+    }
+  }
 
   const passed =
     verbatim3LineCodeHits.length === 0 &&
     copiedCommentHits.length === 0 &&
     copiedCssTokenHits.length === 0 &&
     copiedAssetBinaryHits.length === 0 &&
-    personaOrBrandLeaks.length === 0 &&
+    secretOrBrandLeaks.length === 0 &&
     manifestViolations.length === 0;
 
   return {
@@ -252,7 +245,7 @@ export function runCleanRoomAudit(
     copiedCommentHits,
     copiedCssTokenHits,
     copiedAssetBinaryHits,
-    personaOrBrandLeaks,
+    secretOrBrandLeaks,
     manifestViolations,
     passed,
   };

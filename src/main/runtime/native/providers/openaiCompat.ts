@@ -1,11 +1,11 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import {
   assertAllowedCloudEndpoint,
+  DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   iterateSseFrames,
+  scrubSecrets,
   type ProviderAdapter,
   type ProviderStreamChunk,
   type ProviderTurnRequest,
@@ -31,6 +31,7 @@ export interface OpenAiCompatAdapterOptions {
   endpointUrl?: string;
   fetchFn?: typeof fetch;
   allowMockEndpoint?: boolean;
+  streamIdleTimeoutMs?: number;
 }
 
 /**
@@ -42,12 +43,14 @@ export class OpenAiCompatProviderAdapter implements ProviderAdapter {
   private readonly endpointUrl: string;
   private readonly fetchFn: typeof fetch;
   private readonly allowMockEndpoint: boolean;
+  private readonly streamIdleTimeoutMs: number;
 
   constructor(id: OpenAiCompatProviderId, options: OpenAiCompatAdapterOptions = {}) {
     this.id = id;
     this.endpointUrl = options.endpointUrl ?? DEFAULT_BASE_URLS[id];
     this.fetchFn = options.fetchFn ?? fetch;
     this.allowMockEndpoint = options.allowMockEndpoint ?? false;
+    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
   }
 
   async *streamTurn(
@@ -113,16 +116,16 @@ export class OpenAiCompatProviderAdapter implements ProviderAdapter {
 
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
-      throw new Error(`${this.id} HTTP ${response.status}: ${errText.slice(0, 400)}`);
+      throw new Error(`${this.id} HTTP ${response.status}: ${scrubSecrets(errText).slice(0, 400)}`);
     }
 
     const pendingCalls = new Map<number, { id: string; name: string; args: string }>();
 
-    for await (const frame of iterateSseFrames(response.body)) {
+    for await (const frame of iterateSseFrames(response.body, this.streamIdleTimeoutMs)) {
       if (frame.data === '[DONE]') {
         break;
       }
-      const parsed = JSON.parse(frame.data) as {
+      let parsed: {
         choices?: Array<{
           delta?: {
             content?: string | null;
@@ -136,6 +139,11 @@ export class OpenAiCompatProviderAdapter implements ProviderAdapter {
           prompt_tokens_details?: { cached_tokens?: number };
         };
       };
+      try {
+        parsed = JSON.parse(frame.data) as typeof parsed;
+      } catch {
+        continue;
+      }
 
       const choice = parsed.choices?.[0];
       const textDelta = choice?.delta?.content ?? undefined;

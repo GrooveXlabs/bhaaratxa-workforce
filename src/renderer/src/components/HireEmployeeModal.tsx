@@ -1,9 +1,7 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { ProviderId } from '@shared/busTypes';
 import type { ExecutionMode } from '@shared/events';
 import { BHAARATXA_ROLE_TEMPLATES, type AvatarAccessory, type HairStyle, type OutfitStyle } from '@shared/roles';
@@ -33,6 +31,15 @@ export const HireEmployeeModal: React.FC = () => {
   const [outfitStyle, setOutfitStyle] = useState<OutfitStyle>(defaultRole.defaultAvatar.outfitStyle);
   const [accessory, setAccessory] = useState<AvatarAccessory>(defaultRole.defaultAvatar.accessory);
   const [accentColor, setAccentColor] = useState(defaultRole.defaultAvatar.accentColor);
+
+  useEffect(() => {
+    if (!hireModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setHireModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [hireModalOpen, setHireModalOpen]);
 
   if (!hireModalOpen) {
     return null;
@@ -96,8 +103,8 @@ export const HireEmployeeModal: React.FC = () => {
     >
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="bw-panel"
-        style={{ width: 480, padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}
+        className="bw-panel bw-modal-card"
+        style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <h3 style={{ margin: 0, fontSize: 15 }}>Hire AI Engineering Employee</h3>

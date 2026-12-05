@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -20,7 +18,7 @@ import { WorktreeManager } from '../src/main/bus/worktreeManager';
 import { ApprovalGate } from '../src/main/runtime/approvalGate';
 import type { ProviderAdapter, ProviderTurnRequest } from '../src/main/runtime/native/providers/types';
 import type { PtyHandleLike } from '../src/main/runtime/pty/openCodePtyRunner';
-import { UnifiedAgentRuntime, LicenseAgentLimitError } from '../src/main/runtime/unifiedRuntime';
+import { UnifiedAgentRuntime } from '../src/main/runtime/unifiedRuntime';
 import { KeyVault, type SafeStorageBackend } from '../src/main/security/keyVault';
 import { runSystemPreflight } from '../src/main/system/preflight';
 import { createPreloadApi, type IpcRendererAdapter } from '../src/preload/index';
@@ -188,7 +186,7 @@ describe('Daily-Driver Upgrades: Merge/Discard Worktree, Remove/Delete, Follow-U
     expect(fs.existsSync(conflictWt.worktreePath)).toBe(false);
   });
 
-  it('reclaims Starter 3/3 license slots on removeAgent and strips dangling blockers on deleteTask', async () => {
+  it('removes agents cleanly and strips dangling blockers on deleteTask', async () => {
     const repo = initTempGitRepo();
     tempDirs.push(repo);
 
@@ -198,25 +196,16 @@ describe('Daily-Driver Upgrades: Merge/Discard Worktree, Remove/Delete, Follow-U
     await runtime.start();
 
     const avatar = BHAARATXA_ROLE_TEMPLATES[0]!.defaultAvatar;
-    for (const id of ['a1', 'a2', 'a3']) {
+    for (const id of ['a1', 'a2', 'a3', 'a4']) {
       await runtime.hireAgent({
         agentId: id,
         displayName: id.toUpperCase(),
-        roleId: 'backend-api',
+        roleId: id === 'a4' ? 'qa-verifier' : 'backend-api',
         executionMode: 'opencode_pty',
         avatar,
       });
     }
-
-    await expect(
-      runtime.hireAgent({
-        agentId: 'a4',
-        displayName: 'A4',
-        roleId: 'qa-verifier',
-        executionMode: 'opencode_pty',
-        avatar,
-      }),
-    ).rejects.toBeInstanceOf(LicenseAgentLimitError);
+    expect((await bus.loadRoster()).agents).toHaveLength(4);
 
     const now = new Date().toISOString();
     await bus.upsertTask({
@@ -246,16 +235,17 @@ describe('Daily-Driver Upgrades: Merge/Discard Worktree, Remove/Delete, Follow-U
 
     const removed = await runtime.removeAgent('a2');
     expect(removed).toBe(true);
+    expect((await bus.loadRoster()).agents).toHaveLength(3);
 
-    // Slot reclaimed: hiring a4 succeeds inside Starter 3/3 limit
-    const a4 = await runtime.hireAgent({
-      agentId: 'a4',
-      displayName: 'A4 Replacement',
+    // No local cap: a replacement agent hires cleanly after removal.
+    const a5 = await runtime.hireAgent({
+      agentId: 'a5',
+      displayName: 'A5 Replacement',
       roleId: 'qa-verifier',
       executionMode: 'opencode_pty',
       avatar,
     });
-    expect(a4.agentId).toBe('a4');
+    expect(a5.agentId).toBe('a5');
 
     // Open task assigned to removed agent was unassigned safely
     const boardMid = await bus.loadBoard();
@@ -435,9 +425,9 @@ describe('Daily-Driver Upgrades: Merge/Discard Worktree, Remove/Delete, Follow-U
     expect(preflight.git.available).toBe(true);
     expect(preflight.safeStorageAvailable).toBe(true);
 
-    // Guided demo seeds remaining Starter slots + BW-101..BW-103 safely
+    // Guided demo seeds all three starter roles plus BW-101..BW-103 safely (no local agent cap).
     const seedRes = await runtime.seedGuidedDemo();
-    expect(seedRes.agentsCreated).toBe(1); // 2 already hired -> 1 remaining under Starter 3/3
+    expect(seedRes.agentsCreated).toBe(3);
     expect(seedRes.tasksCreated).toBe(3);
   });
 });

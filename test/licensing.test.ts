@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,7 +8,6 @@ import { describe, expect, it } from 'vitest';
 import {
   bytesToBase64,
   base64ToBytes,
-  canHireAnotherAgent,
   DEFAULT_BHAARATXA_PUBLIC_KEY_B64,
   serializeLicenseSigningPayload,
   TIER_MATRIX,
@@ -64,20 +61,18 @@ describe('Phase 2 Pure-ESM @noble/ed25519 Licensing Gate', () => {
     const proRes = await verifyLicenseEnvelope(proEnvelope, { publicKeyB64, nowMs });
     expect(proRes.valid).toBe(true);
     expect(proRes.tier).toBe('pro');
-    expect(proRes.capabilities.maxAgents).toBe(Number.POSITIVE_INFINITY);
-    expect(proRes.capabilities.multiProjectFloors).toBe(true);
-    expect(proRes.capabilities.scheduledWebhooks24x7).toBe(true);
-    expect(proRes.capabilities.clientLiveShareLink).toBe(true);
-    expect(canHireAnotherAgent(50, proRes.capabilities)).toBe(true);
+    expect(proRes.capabilities.autoSwarmOrchestration).toBe(true);
+    expect(proRes.capabilities.otlpTelemetryExport).toBe(true);
+    expect(proRes.capabilities.customRolePacks).toBe(true);
 
     const agencyEnvelope = await issueSignedTestEnvelope(secretKey, { tier: 'agency', expiresAt: null });
     const agencyRes = await verifyLicenseEnvelope(JSON.stringify(agencyEnvelope), { publicKeyB64, nowMs });
     expect(agencyRes.valid).toBe(true);
     expect(agencyRes.tier).toBe('agency');
-    expect(agencyRes.capabilities.floatingCaptureCompanion).toBe(true);
+    expect(agencyRes.capabilities.customRolePacks).toBe(true);
   });
 
-  it('fails closed to starter (maxAgents: 3) on missing, tampered, malformed, wrong-key, or expired envelopes', async () => {
+  it('fails closed to starter capabilities on missing, tampered, malformed, wrong-key, or expired envelopes', async () => {
     const { secretKey, publicKey } = await ed.keygenAsync();
     const wrongKeys = await ed.keygenAsync();
     const publicKeyB64 = bytesToBase64(publicKey);
@@ -91,8 +86,6 @@ describe('Phase 2 Pure-ESM @noble/ed25519 Licensing Gate', () => {
       capabilities: TIER_MATRIX.starter,
       reason: 'none',
     });
-    expect(canHireAnotherAgent(2, noneRes.capabilities)).toBe(true);
-    expect(canHireAnotherAgent(3, noneRes.capabilities)).toBe(false);
 
     // Tampered tier claim without re-signing
     const validStarter = await issueSignedTestEnvelope(secretKey, { tier: 'starter' });
@@ -101,7 +94,7 @@ describe('Phase 2 Pure-ESM @noble/ed25519 Licensing Gate', () => {
     expect(tamperedRes.valid).toBe(false);
     expect(tamperedRes.tier).toBe('starter');
     expect(tamperedRes.reason).toBe('invalid_signature');
-    expect(tamperedRes.capabilities.maxAgents).toBe(3);
+    expect(tamperedRes.capabilities.otlpTelemetryExport).toBe(false);
 
     // Signed by wrong private key
     const validPro = await issueSignedTestEnvelope(secretKey, { tier: 'pro' });
@@ -176,7 +169,7 @@ describe('Phase 2 Pure-ESM @noble/ed25519 Licensing Gate', () => {
     const verified = await verifyLicenseEnvelope(minted, { publicKeyB64, nowMs });
     expect(verified.valid).toBe(true);
     expect(verified.tier).toBe('pro');
-    expect(verified.capabilities.maxAgents).toBe(Number.POSITIVE_INFINITY);
+    expect(verified.capabilities.otlpTelemetryExport).toBe(true);
 
     await expect(
       mintSignedLicenseEnvelope({

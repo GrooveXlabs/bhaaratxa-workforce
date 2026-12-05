@@ -1,11 +1,12 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import {
   assertAllowedCloudEndpoint,
+  DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   iterateSseFrames,
+  safeParseJsonObject,
+  scrubSecrets,
   type ProviderAdapter,
   type ProviderStreamChunk,
   type ProviderTurnRequest,
@@ -18,6 +19,7 @@ export interface AnthropicAdapterOptions {
   endpointUrl?: string;
   fetchFn?: typeof fetch;
   allowMockEndpoint?: boolean;
+  streamIdleTimeoutMs?: number;
 }
 
 /**
@@ -29,11 +31,13 @@ export class AnthropicProviderAdapter implements ProviderAdapter {
   private readonly endpointUrl: string;
   private readonly fetchFn: typeof fetch;
   private readonly allowMockEndpoint: boolean;
+  private readonly streamIdleTimeoutMs: number;
 
   constructor(options: AnthropicAdapterOptions = {}) {
     this.endpointUrl = options.endpointUrl ?? 'https://api.anthropic.com/v1/messages';
     this.fetchFn = options.fetchFn ?? fetch;
     this.allowMockEndpoint = options.allowMockEndpoint ?? false;
+    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
   }
 
   async *streamTurn(
@@ -64,7 +68,7 @@ export class AnthropicProviderAdapter implements ProviderAdapter {
             type: 'tool_use',
             id: tc.id,
             name: tc.name,
-            input: JSON.parse(tc.argumentsJson || '{}') as Record<string, unknown>,
+            input: safeParseJsonObject(tc.argumentsJson || '{}'),
           });
         }
         return { role: 'assistant', content: blocks };
@@ -103,7 +107,7 @@ export class AnthropicProviderAdapter implements ProviderAdapter {
 
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
-      throw new Error(`Anthropic HTTP ${response.status}: ${errText.slice(0, 400)}`);
+      throw new Error(`Anthropic HTTP ${response.status}: ${scrubSecrets(errText).slice(0, 400)}`);
     }
 
     const toolBlocks = new Map<number, { id: string; name: string; jsonBuf: string }>();
@@ -111,8 +115,8 @@ export class AnthropicProviderAdapter implements ProviderAdapter {
     let cacheReadTokens = 0;
     let cacheCreationTokens = 0;
 
-    for await (const frame of iterateSseFrames(response.body)) {
-      const parsed = JSON.parse(frame.data) as {
+    for await (const frame of iterateSseFrames(response.body, this.streamIdleTimeoutMs)) {
+      let parsed: {
         type?: string;
         index?: number;
         message?: { usage?: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } };
@@ -120,6 +124,11 @@ export class AnthropicProviderAdapter implements ProviderAdapter {
         delta?: { type?: string; text?: string; partial_json?: string; stop_reason?: string };
         usage?: { output_tokens?: number };
       };
+      try {
+        parsed = JSON.parse(frame.data) as typeof parsed;
+      } catch {
+        continue;
+      }
 
       const evtType = parsed.type ?? frame.event;
       if (evtType === 'message_start' && parsed.message?.usage) {

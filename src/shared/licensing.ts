@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import * as ed from '@noble/ed25519';
 import { z } from 'zod';
@@ -10,45 +8,41 @@ export type LicenseTier = 'starter' | 'pro' | 'agency';
 
 export interface TierCapabilities {
   readonly tier: LicenseTier;
-  readonly maxAgents: number;
   readonly freeOpenCode: boolean;
   readonly byokNativeApi: boolean;
-  readonly multiProjectFloors: boolean;
-  readonly scheduledWebhooks24x7: boolean;
-  readonly floatingCaptureCompanion: boolean;
-  readonly clientLiveShareLink: boolean;
+  readonly autoSwarmOrchestration: boolean;
+  readonly otlpTelemetryExport: boolean;
+  readonly customRolePacks: boolean;
+  readonly commercialSupportSla: boolean;
 }
 
 export const TIER_MATRIX: Record<LicenseTier, TierCapabilities> = {
   starter: {
     tier: 'starter',
-    maxAgents: 3,
     freeOpenCode: true,
     byokNativeApi: true,
-    multiProjectFloors: false,
-    scheduledWebhooks24x7: false,
-    floatingCaptureCompanion: false,
-    clientLiveShareLink: false,
+    autoSwarmOrchestration: true,
+    otlpTelemetryExport: false,
+    customRolePacks: false,
+    commercialSupportSla: false,
   },
   pro: {
     tier: 'pro',
-    maxAgents: Number.POSITIVE_INFINITY,
     freeOpenCode: true,
     byokNativeApi: true,
-    multiProjectFloors: true,
-    scheduledWebhooks24x7: true,
-    floatingCaptureCompanion: true,
-    clientLiveShareLink: true,
+    autoSwarmOrchestration: true,
+    otlpTelemetryExport: true,
+    customRolePacks: true,
+    commercialSupportSla: false,
   },
   agency: {
     tier: 'agency',
-    maxAgents: Number.POSITIVE_INFINITY,
     freeOpenCode: true,
     byokNativeApi: true,
-    multiProjectFloors: true,
-    scheduledWebhooks24x7: true,
-    floatingCaptureCompanion: true,
-    clientLiveShareLink: true,
+    autoSwarmOrchestration: true,
+    otlpTelemetryExport: true,
+    customRolePacks: true,
+    commercialSupportSla: true,
   },
 };
 
@@ -164,7 +158,8 @@ function failClosed(reason: LicenseValidationReason): LicenseValidationResult {
 /**
  * Cryptographically validates a `SignedLicenseEnvelope` via pure-ESM `@noble/ed25519` (zero `node:*` imports).
  * Any missing, malformed, tampered, signature-invalid, expired, or lease-stale envelope
- * ALWAYS fails closed to `starter` (`maxAgents: 3`).
+ * ALWAYS fails closed to `starter`. The Apache-2.0 core has no local agent cap; Ed25519
+ * envelopes only unlock commercial capabilities (OTLP telemetry export and agency role packs).
  */
 export async function verifyLicenseEnvelope(
   rawEnvelope: unknown,
@@ -240,12 +235,4 @@ export async function verifyLicenseEnvelope(
     tier: envelope.tier,
     capabilities: TIER_MATRIX[envelope.tier],
   };
-}
-
-/** Checks whether hiring another agent is allowed under validated license capabilities. */
-export function canHireAnotherAgent(activeAgentCount: number, capabilities: TierCapabilities): boolean {
-  if (!Number.isFinite(activeAgentCount) || activeAgentCount < 0) {
-    return false;
-  }
-  return activeAgentCount < capabilities.maxAgents;
 }

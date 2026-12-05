@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -360,7 +358,7 @@ describe('Edge Cases: IPC Security Bounds, Merge Guards, AGY Framing & Concurren
     const udata = fs.mkdtempSync(path.join(os.tmpdir(), 'bw-conc-u-'));
     tempDirs.push(repoA, repoB, udata);
 
-    // Concurrent seedGuidedDemo calls serialize cleanly without hitting LicenseAgentLimitError or duplicating tasks
+    // Concurrent seedGuidedDemo calls serialize cleanly without duplicating tasks.
     const busA = new WorkspaceBus(repoA, { committerOptions: { coalesceMs: 10, maxWaitMs: 30 } });
     const runtime = new UnifiedAgentRuntime({ bus: busA });
     runtimes.push(runtime);

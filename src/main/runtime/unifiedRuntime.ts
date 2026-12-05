@@ -1,9 +1,12 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
+  areTaskDependenciesMet,
   SafeEntityIdSchema,
   type AgentRosterEntry,
   type BoardDocument,
@@ -11,42 +14,60 @@ import {
   type ProviderId,
   type TaskMail,
 } from '@shared/busTypes';
+import { BhaaratxaError, scrubSecrets } from '@shared/errors';
 import type { AgentActivityEvent, GuardTier } from '@shared/events';
-import type {
-  AgentTelemetrySnapshot,
-  DispatchTaskInput,
-  DispatchTaskResult,
-  GuidedDemoSeedResult,
-  HireAgentInput,
-  TerminalProbeReply,
-  WorktreeDiffSummary,
-  WorktreeDiscardResult,
-  WorktreeMergeResult,
+import {
+  DispatchSprintGoalInputSchema,
+  TestProviderConnectionInputSchema,
+  type AgentTelemetrySnapshot,
+  type ConfiguredSecretSummary,
+  type DiagnosticBundleResult,
+  type DispatchSprintGoalInput,
+  type DispatchTaskInput,
+  type DispatchTaskResult,
+  type GuidedDemoSeedResult,
+  type HireAgentInput,
+  type OsConfigState,
+  type ProviderConnectionTestResult,
+  type SprintGoalResult,
+  type TerminalProbeReply,
+  type TestProviderConnectionInput,
+  type WorktreeDiffSummary,
+  type WorktreeDiscardResult,
+  type WorktreeMergeResult,
 } from '@shared/ipc';
 import { LoopbackOtlpCollector } from '../telemetry/otlpCollector';
 import {
-  canHireAnotherAgent,
   verifyLicenseEnvelope,
   type LicenseValidationResult,
   type VerifyLicenseOptions,
 } from '@shared/licensing';
 import { BHAARATXA_ROLE_TEMPLATES, findRoleTemplate } from '@shared/roles';
+import { writeAtomic } from '../bus/atomicFs';
 import { CircuitBreaker } from '../bus/circuitBreaker';
 import { WorkspaceBus } from '../bus/workspaceBus';
 import {
+  buildSprintBranchName,
+  parseWorktreeBranch,
   probeGitWorkspace,
   WorktreeManager,
   type WorktreeFinalizeResult,
 } from '../bus/worktreeManager';
 import type { KeyVault } from '../security/keyVault';
-import { resolveAgyBinary } from '../system/preflight';
+import { canonicalizeRepoPath, OsConfigStore } from '../security/osConfig';
+import { resolveAgyBinary, runSystemPreflight } from '../system/preflight';
 import { ApprovalGate } from './approvalGate';
 import { NativeApiRunner, type NativeRunResult } from './native/nativeApiRunner';
 import { AnthropicProviderAdapter } from './native/providers/anthropic';
 import { GeminiProviderAdapter } from './native/providers/gemini';
 import { OllamaProviderAdapter } from './native/providers/ollama';
 import { OpenAiCompatProviderAdapter } from './native/providers/openaiCompat';
-import type { ProviderAdapter } from './native/providers/types';
+import {
+  assertAllowedCloudEndpoint,
+  assertSafeOllamaEndpoint,
+  resolveOllamaEndpoint,
+  type ProviderAdapter,
+} from './native/providers/types';
 import { AgyRunner, type AgyRunnerOptions } from './pty/agyRunner';
 import {
   OpenCodePtyRunner,
@@ -55,6 +76,7 @@ import {
 } from './pty/openCodePtyRunner';
 import { reapOrphanedPtyProcesses, type OrphanReaperDeps } from './pty/orphanReaper';
 import { SseHookServer } from './pty/sseHookServer';
+import { SprintBudgetLedger } from './sprintBudget';
 
 export const DEFAULT_MODEL_BY_PROVIDER: Record<ProviderId, string> = {
   gemini: 'gemini-2.5-flash',
@@ -90,6 +112,7 @@ function buildRolePrompts(
           `and concisely summarize the verified changes and test outcomes in your final response.`,
         ]
       : [
+          `use git_status/git_diff/list_dir/read_file to inspect safely, create_task/update_task when coordinating subtasks,`,
           `record architectural insights via update_memory, request peer review via send_task_mail when finished,`,
           `and concisely summarize the verified changes and test outcomes in your final response.`,
         ]),
@@ -110,30 +133,31 @@ function buildRolePrompts(
   return { systemPrompt, initialPrompt };
 }
 
+const ALL_BYOK_PROVIDERS: readonly ProviderId[] = [
+  'airouter',
+  'gemini',
+  'openai',
+  'anthropic',
+  'openrouter',
+  'groq',
+];
+
 function resolveTaskWorktreeAgentId(task: BoardTask, runningTasks: Map<string, string>): string | null {
+  if (task.worktreeOwnerId) {
+    return task.worktreeOwnerId;
+  }
+  const parsed = parseWorktreeBranch(task.worktreeBranch);
+  if (parsed?.kind === 'agent_task') {
+    return parsed.agentId;
+  }
   if (task.assigneeId) return task.assigneeId;
   const running = runningTasks.get(task.id);
   if (running) return running;
-  if (task.worktreeBranch) {
-    const match = /^bw\/([^/]+)\//.exec(task.worktreeBranch);
-    if (match?.[1]) return match[1];
-  }
   return null;
 }
 
-export class LicenseAgentLimitError extends Error {
-  readonly code = 'LICENSE_AGENT_LIMIT';
-  readonly activeCount: number;
-  readonly maxAgents: number;
-
-  constructor(activeCount: number, maxAgents: number) {
-    super(
-      `License tier limit reached: ${activeCount} active agents (max ${maxAgents}). Upgrade to Bhaaratxa Pro or Agency to unlock unlimited agents.`,
-    );
-    this.name = 'LicenseAgentLimitError';
-    this.activeCount = activeCount;
-    this.maxAgents = maxAgents;
-  }
+function getAbortKey(agentId: string, taskId: string): string {
+  return `${agentId}:${taskId}`;
 }
 
 export interface UnifiedRuntimeOptions {
@@ -142,6 +166,12 @@ export interface UnifiedRuntimeOptions {
   approvalGate?: ApprovalGate;
   worktreeManager?: WorktreeManager;
   keyVault?: KeyVault;
+  osConfig?: OsConfigStore;
+  configDir?: string;
+  requireExecutionConsent?: boolean;
+  requireRepoTrustForSafeTests?: boolean;
+  fetchFn?: typeof fetch;
+  detectAgyBinary?: () => Promise<string | null>;
   resolveApiKey?: (providerId: ProviderId) => Promise<string | null> | string | null;
   adapters?: Map<ProviderId, ProviderAdapter>;
   hookPort?: number;
@@ -175,6 +205,7 @@ export class UnifiedAgentRuntime {
   readonly approvalGate: ApprovalGate;
   readonly worktrees: WorktreeManager;
   readonly keyVault?: KeyVault;
+  readonly osConfig: OsConfigStore;
   readonly hookServer: SseHookServer;
   readonly otlpCollector: LoopbackOtlpCollector;
   readonly ptyRunner: OpenCodePtyRunner;
@@ -186,14 +217,26 @@ export class UnifiedAgentRuntime {
   private readonly agentAborts = new Map<string, AbortController>();
   private readonly runningTasks = new Map<string, string>();
   private readonly agentActiveTask = new Map<string, string>();
+  private readonly pendingTaskDispatches = new Set<string>();
+  private readonly pendingAgentDispatches = new Set<string>();
+  private readonly pendingSprintRoots = new Set<string>();
   private readonly taskBaseBranches = new Map<string, string>();
+  private readonly sprintLedgers = new Map<string, SprintBudgetLedger>();
+  private readonly sprintMaxConcurrent = new Map<string, number>();
+  private readonly sprintMaxTurns = new Map<string, number>();
   private readonly agyConversations = new Map<string, string>();
   private readonly activeRunPromises = new Set<Promise<void>>();
   private readonly swarmHopsByTask = new Map<string, number>();
   private readonly deferredSwarmMails: Array<{ mail: TaskMail; filename: string }> = [];
   private readonly verifyLicenseOptions?: VerifyLicenseOptions;
   private readonly resolveApiKey?: (providerId: ProviderId) => Promise<string | null> | string | null;
+  private readonly fetchFn: typeof fetch;
+  private readonly detectAgyBinaryFn: () => Promise<string | null>;
+  private readonly requireExecutionConsent: boolean;
+  private readonly requireRepoTrustForSafeTests: boolean;
+  private readonly adapters: Map<ProviderId, ProviderAdapter>;
   private busMailUnsubscribe: (() => void) | null = null;
+  private readonly approvalGateUnsubscribe: () => void;
   private autoSwarmEnabled: boolean;
   private cachedLicenseEnvelope: string | null = null;
   private activeSeedPromise: Promise<GuidedDemoSeedResult> | null = null;
@@ -202,8 +245,14 @@ export class UnifiedAgentRuntime {
   constructor(options: UnifiedRuntimeOptions) {
     this.bus = options.bus;
     this.keyVault = options.keyVault;
+    this.osConfig = options.osConfig ?? new OsConfigStore(options.configDir);
+    this.requireExecutionConsent = options.requireExecutionConsent ?? false;
+    this.requireRepoTrustForSafeTests = options.requireRepoTrustForSafeTests ?? false;
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.detectAgyBinaryFn = options.detectAgyBinary ?? (() => resolveAgyBinary().catch(() => null));
     this.resolveApiKey = options.resolveApiKey;
     this.verifyLicenseOptions = options.verifyLicenseOptions;
+    this.adapters = options.adapters ?? buildDefaultAdapters();
     this.autoSwarmEnabled = options.autoSwarmEnabled ?? false;
     this.worktrees = options.worktreeManager ?? new WorktreeManager(options.bus.projectRoot);
 
@@ -224,6 +273,11 @@ export class UnifiedAgentRuntime {
     );
 
     this.approvalGate = options.approvalGate ?? new ApprovalGate({
+      isRepoTrustedForAutoTests: () =>
+        !this.requireRepoTrustForSafeTests ? true : this.osConfig.isRepoTrustedForAutoTests(this.bus.projectRoot),
+      getExtraSafeCommands: async () => (await this.osConfig.load()).safeCommands,
+    });
+    this.approvalGateUnsubscribe = this.approvalGate.subscribe({
       onRequested: (summary) => {
         this.publishEvent({
           type: 'permission.requested',
@@ -284,9 +338,12 @@ export class UnifiedAgentRuntime {
       bus: this.bus,
       breaker: this.breaker,
       approvalGate: this.approvalGate,
-      adapters: options.adapters ?? buildDefaultAdapters(),
+      adapters: this.adapters,
       keyVault: this.keyVault,
       resolveApiKey: options.resolveApiKey,
+      onBoardUpdated: () => {
+        void this.notifyBoardChanged();
+      },
       emitEvent: (ev) => {
         if (ev.type === 'telemetry.usage') {
           this.otlpCollector.recordUsageSample(ev);
@@ -365,14 +422,8 @@ export class UnifiedAgentRuntime {
     return this.getLicenseStatus();
   }
 
-  /** Enforces Main-process `maxAgents` tier gates before hiring an AI employee. */
+  /** Hires an AI employee. The Apache-2.0 core has no local agent cap. */
   async hireAgent(input: HireAgentInput): Promise<AgentRosterEntry> {
-    const license = await this.getLicenseStatus();
-    const roster = await this.bus.loadRoster();
-    if (!canHireAnotherAgent(roster.agents.length, license.capabilities)) {
-      throw new LicenseAgentLimitError(roster.agents.length, license.capabilities.maxAgents);
-    }
-
     const role = findRoleTemplate(input.roleId);
     const entry: AgentRosterEntry = {
       agentId: input.agentId,
@@ -424,7 +475,8 @@ export class UnifiedAgentRuntime {
     }
 
     const controller = new AbortController();
-    this.agentAborts.set(params.agentId, controller);
+    const abortKey = getAbortKey(params.agentId, params.taskId);
+    this.agentAborts.set(abortKey, controller);
 
     try {
       const run = await this.nativeRunner.runTask(params.providerId, {
@@ -460,7 +512,9 @@ export class UnifiedAgentRuntime {
 
       return { run, finalize };
     } finally {
-      this.agentAborts.delete(params.agentId);
+      if (this.agentAborts.get(abortKey) === controller) {
+        this.agentAborts.delete(abortKey);
+      }
     }
   }
 
@@ -490,15 +544,15 @@ export class UnifiedAgentRuntime {
     for (const listener of this.boardSubscribers) {
       listener(board);
     }
-    if (this.autoSwarmEnabled && !this.shuttingDown) {
+    if ((this.autoSwarmEnabled || board.tasks.some((t) => Boolean(t.sprintId))) && !this.shuttingDown) {
       void this.dispatchEligibleUnblockedTasks(board).catch(() => undefined);
     }
     return board;
   }
 
   /**
-   * Provisions a per-task Git worktree and dispatches either Mode A (`native_byok`) asynchronously
-   * or Mode B (`opencode_pty`) ConPTY execution for a Kanban task.
+   * Synchronously reserves `(taskId, targetAgentId)` before awaiting async git/bus I/O
+   * so simultaneous board triggers or Auto-Swarm wakeups cannot double-dispatch a task.
    */
   async dispatchTask(input: DispatchTaskInput): Promise<DispatchTaskResult> {
     const taskId = SafeEntityIdSchema.parse(input.taskId);
@@ -506,219 +560,878 @@ export class UnifiedAgentRuntime {
       SafeEntityIdSchema.parse(input.agentId);
     }
 
-    const gitProbe = await probeGitWorkspace(this.bus.projectRoot);
-    if (!gitProbe.isGitRepo) {
-      throw new Error(
-        'Current workspace folder is not a Git repository. Click "Init Git" to initialize it cleanly or "Open Repo…" to select a Git repository.',
-      );
+    if (this.runningTasks.has(taskId) || this.pendingTaskDispatches.has(taskId)) {
+      throw new BhaaratxaError({
+        code: 'BW_TASK_ALREADY_ACTIVE',
+        what: `Task "${taskId}" is already running or being dispatched.`,
+        fix: 'Wait for the current worker to settle or stop the active task before re-dispatching.',
+        recovery: { safeToRetry: false, sideEffects: 'none' },
+      });
     }
-    if (!gitProbe.hasHeadCommit) {
-      throw new Error(
-        'Git repository has no commits yet. Click "Init Git" to create a baseline commit so isolated branches can be created.',
-      );
-    }
+    this.pendingTaskDispatches.add(taskId);
+    let reservedAgentId: string | null = null;
 
-    if (this.runningTasks.has(taskId)) {
-      throw new Error(`Task "${taskId}" is already running.`);
-    }
-
-    const board = await this.bus.loadBoard();
-    const task = board.tasks.find((t) => t.id === taskId);
-    if (!task) {
-      throw new Error(`Board task "${taskId}" not found.`);
-    }
-
-    const unmetDeps = task.dependsOn.filter((depId) => {
-      const dep = board.tasks.find((t) => t.id === depId);
-      return !dep || dep.column !== 'done';
-    });
-    if (unmetDeps.length > 0) {
-      throw new Error(`Task "${taskId}" is blocked by unfinished dependencies: ${unmetDeps.join(', ')}`);
-    }
-
-    const targetAgentId = input.agentId ?? task.assigneeId;
-    if (!targetAgentId) {
-      throw new Error(`Task "${taskId}" has no assigned employee. Assign an agent before running.`);
-    }
-
-    if (this.agentActiveTask.has(targetAgentId)) {
-      throw new Error(`Agent "${targetAgentId}" is already executing task "${this.agentActiveTask.get(targetAgentId)}".`);
-    }
-
-    const roster = await this.bus.loadRoster();
-    const agent = roster.agents.find((a) => a.agentId === targetAgentId);
-    if (!agent) {
-      throw new Error(`Assigned agent "${targetAgentId}" is not hired in this workspace.`);
-    }
-
-    if (agent.executionMode === 'demo_scripted') {
-      throw new Error(`Agent "${agent.displayName}" is in demo_scripted mode. Hire a BYOK API or OpenCode CLI employee to run live tasks.`);
-    }
-
-    if (agent.executionMode === 'native_byok') {
-      const providerId: ProviderId = agent.provider ?? 'gemini';
-      if (providerId !== 'ollama') {
-        const hasVaultKey = this.keyVault ? await this.keyVault.hasProviderKey(providerId) : false;
-        const hasFallbackKey =
-          !hasVaultKey && this.resolveApiKey ? Boolean(await this.resolveApiKey(providerId)) : false;
-        if (!hasVaultKey && !hasFallbackKey && (this.keyVault || this.resolveApiKey)) {
-          throw new Error(
-            `No API key saved for provider "${providerId}". Open "Keys & License" to save an encrypted key first.`,
-          );
+    try {
+      if (this.requireExecutionConsent) {
+        const consented = await this.osConfig.isExecutionConsentAccepted();
+        if (!consented) {
+          throw new BhaaratxaError({
+            code: 'BW_EXECUTION_CONSENT_REQUIRED',
+            what: 'Execution safety consent has not been accepted yet.',
+            fix: 'Run "bw consent accept" or pass "--accept-execution-consent" (or confirm Studio Readiness in Desktop).',
+            docsAnchor: 'bw_execution_consent_required',
+            recovery: { safeToRetry: true, sideEffects: 'none' },
+          });
         }
       }
-    }
 
-    const baseBranch = gitProbe.defaultBranch && gitProbe.defaultBranch !== 'HEAD' ? gitProbe.defaultBranch : 'HEAD';
-    const { worktreePath, branchName } = await this.worktrees.ensureWorktree(targetAgentId, taskId, baseBranch);
-
-    let followUpContext: string | undefined;
-    if (input.promptOverride && task.worktreeBranch) {
-      const prevDiff = await this.worktrees.readWorktreeDiff(targetAgentId, taskId).catch(() => null);
-      if (prevDiff && prevDiff.exists && (prevDiff.statusShort || prevDiff.diffText)) {
-        followUpContext = [prevDiff.statusShort, prevDiff.diffText].filter(Boolean).join('\n\n');
+      const gitProbe = await probeGitWorkspace(this.bus.projectRoot);
+      if (!gitProbe.isGitRepo) {
+        throw new BhaaratxaError({
+          code: 'BW_NOT_GIT_REPO',
+          what: 'Current workspace folder is not a Git repository.',
+          fix: 'Run "bw init" / "git init" or click "Init Git" before dispatching tasks.',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
       }
-    }
+      if (!gitProbe.hasHeadCommit) {
+        throw new BhaaratxaError({
+          code: 'BW_NO_HEAD_COMMIT',
+          what: 'Git repository has no baseline commit yet.',
+          fix: 'Create an initial commit (or click "Init Git") so isolated branches can be created.',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
+      }
 
-    const startedTask: BoardTask = {
-      ...task,
-      column: 'in_progress',
-      assigneeId: targetAgentId,
-      worktreeBranch: branchName,
-      worktreePath,
-      updatedAt: new Date().toISOString(),
-    };
-    await this.bus.upsertTask(startedTask);
-    await this.notifyBoardChanged();
+      const board = await this.bus.loadBoard();
+      const task = board.tasks.find((t) => t.id === taskId);
+      if (!task) {
+        throw new Error(`Board task "${taskId}" not found.`);
+      }
 
-    this.runningTasks.set(taskId, targetAgentId);
-    this.agentActiveTask.set(targetAgentId, taskId);
-    this.taskBaseBranches.set(taskId, gitProbe.defaultBranch && gitProbe.defaultBranch !== 'HEAD' ? gitProbe.defaultBranch : 'main');
+      const depCheck = areTaskDependenciesMet(task, board.tasks);
+      if (!depCheck.met) {
+        const targetLabel = task.sprintId ? 'review or done' : 'done';
+        throw new Error(
+          `Task "${taskId}" has unfinished dependencies until upstream tasks reach ${targetLabel}: ${depCheck.missingIds.join(', ')}`,
+        );
+      }
 
-    if (agent.executionMode === 'native_byok') {
-      const providerId: ProviderId = agent.provider ?? 'gemini';
-      const model = agent.model ?? DEFAULT_MODEL_BY_PROVIDER[providerId];
-      const { systemPrompt, initialPrompt } = buildRolePrompts(
-        agent,
-        startedTask,
+      const targetAgentId = input.agentId ?? task.assigneeId;
+      if (!targetAgentId) {
+        throw new Error(`Task "${taskId}" has no assigned employee. Assign an agent before running.`);
+      }
+
+      if (this.agentActiveTask.has(targetAgentId) || this.pendingAgentDispatches.has(targetAgentId)) {
+        throw new BhaaratxaError({
+          code: 'BW_AGENT_BUSY',
+          what: `Agent "${targetAgentId}" is already executing task "${this.agentActiveTask.get(targetAgentId) ?? 'pending'}".`,
+          fix: 'Assign another employee or wait until the active task finishes.',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
+      }
+      this.pendingAgentDispatches.add(targetAgentId);
+      reservedAgentId = targetAgentId;
+
+      const roster = await this.bus.loadRoster();
+      const agent = roster.agents.find((a) => a.agentId === targetAgentId);
+      if (!agent) {
+        throw new Error(`Assigned agent "${targetAgentId}" is not hired in this workspace.`);
+      }
+
+      if (agent.executionMode === 'demo_scripted') {
+        throw new Error(`Agent "${agent.displayName}" is in demo_scripted mode. Hire a BYOK API or OpenCode CLI employee to run live tasks.`);
+      }
+
+      const effectiveProvider: ProviderId = input.provider ?? agent.provider ?? 'gemini';
+      if (agent.executionMode === 'native_byok' || input.provider !== undefined) {
+        if (effectiveProvider !== 'ollama') {
+          const hasVaultKey = this.keyVault ? await this.keyVault.hasProviderKey(effectiveProvider) : false;
+          const hasFallbackKey =
+            !hasVaultKey && this.resolveApiKey ? Boolean(await this.resolveApiKey(effectiveProvider)) : false;
+          if (!hasVaultKey && !hasFallbackKey && (this.keyVault || this.resolveApiKey)) {
+            throw new BhaaratxaError({
+              code: 'BW_MISSING_API_KEY',
+              what: `No API key saved for provider "${effectiveProvider}".`,
+              fix: `Open "API Keys & Settings" or set the environment variable for "${effectiveProvider}".`,
+              recovery: { safeToRetry: true, sideEffects: 'none' },
+            });
+          }
+        }
+      }
+
+      const repoBaseBranch = gitProbe.defaultBranch && gitProbe.defaultBranch !== 'HEAD' ? gitProbe.defaultBranch : 'HEAD';
+      const sprintBranchCandidate = task.sprintId ? buildSprintBranchName(task.sprintId) : null;
+      const sprintBranchExists = sprintBranchCandidate
+        ? await this.worktrees.branchExists(sprintBranchCandidate).catch(() => false)
+        : false;
+      const baseBranch = sprintBranchExists && sprintBranchCandidate ? sprintBranchCandidate : repoBaseBranch;
+      const parsedBranch = parseWorktreeBranch(task.worktreeBranch);
+      const existingOwner =
+        task.worktreeOwnerId ?? (parsedBranch?.kind === 'agent_task' ? parsedBranch.agentId : null);
+      const reuseExistingWorktree = Boolean(existingOwner && task.worktreePath && fs.existsSync(task.worktreePath));
+      const worktreeOwnerId = reuseExistingWorktree ? existingOwner! : targetAgentId;
+      const { worktreePath, branchName } = reuseExistingWorktree
+        ? { worktreePath: task.worktreePath!, branchName: task.worktreeBranch! }
+        : await this.worktrees.ensureWorktree(targetAgentId, taskId, baseBranch);
+
+      let followUpContext: string | undefined;
+      if (input.promptOverride && task.worktreeBranch) {
+        const prevDiff = await this.worktrees.readWorktreeDiff(worktreeOwnerId, taskId).catch(() => null);
+        if (prevDiff && prevDiff.exists && (prevDiff.statusShort || prevDiff.diffText)) {
+          followUpContext = [prevDiff.statusShort, prevDiff.diffText].filter(Boolean).join('\n\n');
+        }
+      }
+
+      const startedTask: BoardTask = {
+        ...task,
+        column: 'in_progress',
+        assigneeId: targetAgentId,
+        worktreeBranch: branchName,
         worktreePath,
-        branchName,
-        input.promptOverride,
-        followUpContext,
-      );
-
-      const bgPromise = this.runDispatchedNativeTask({
-        agent,
-        taskId,
-        providerId,
-        model,
-        worktreePath,
-        systemPrompt,
-        initialPrompt,
-        baseBranch: this.taskBaseBranches.get(taskId) ?? 'main',
-      });
-      this.activeRunPromises.add(bgPromise);
-      void bgPromise.finally(() => {
-        this.activeRunPromises.delete(bgPromise);
-      });
-
-      return {
-        started: true,
-        mode: 'native_byok',
-        agentId: targetAgentId,
-        taskId,
-        worktreePath,
-        branchName,
-      };
-    }
-
-    if (agent.executionMode === 'agy_cli') {
-      const { systemPrompt, initialPrompt } = buildRolePrompts(
-        agent,
-        startedTask,
-        worktreePath,
-        branchName,
-        input.promptOverride,
-        followUpContext,
-      );
-      const convKey = `${targetAgentId}:${taskId}`;
-      const existingConv = this.agyConversations.get(convKey);
-      const prompt = existingConv
-        ? initialPrompt
-        : `${systemPrompt}\n\n---\n\n${initialPrompt}`;
-
-      const bgPromise = this.runDispatchedAgyTask({
-        agent,
-        taskId,
-        worktreePath,
-        prompt,
-        model: agent.model,
-        conversationId: existingConv,
-        baseBranch: this.taskBaseBranches.get(taskId) ?? 'main',
-      });
-      this.activeRunPromises.add(bgPromise);
-      void bgPromise.finally(() => {
-        this.activeRunPromises.delete(bgPromise);
-      });
-
-      return {
-        started: true,
-        mode: 'agy_cli',
-        agentId: targetAgentId,
-        taskId,
-        worktreePath,
-        branchName,
-      };
-    }
-
-    // Mode B: OpenCode CLI ConPTY session
-    try {
-      await this.bus.sendTaskMail({
-        taskId,
-        fromAgentId: 'founder',
-        toAgentId: targetAgentId,
-        speechAct: 'assign',
-        subject: `Execute ${taskId}: ${startedTask.title}`,
-        body: input.promptOverride || startedTask.description || `Work inside ${worktreePath} (${branchName}).`,
-      });
-      await this.ptyRunner.startSession({
-        agentId: targetAgentId,
-        taskId,
-        worktreeRoot: worktreePath,
-      });
-      return {
-        started: true,
-        mode: 'opencode_pty',
-        agentId: targetAgentId,
-        taskId,
-        worktreePath,
-        branchName,
-      };
-    } catch (err) {
-      this.runningTasks.delete(taskId);
-      this.agentActiveTask.delete(targetAgentId);
-      this.taskBaseBranches.delete(taskId);
-      await this.bus.upsertTask({
-        ...startedTask,
-        column: task.column === 'in_progress' ? 'todo' : task.column,
+        worktreeOwnerId,
         updatedAt: new Date().toISOString(),
-      }).catch(() => undefined);
-      await this.notifyBoardChanged().catch(() => undefined);
-      const detail = err instanceof Error ? err.message : String(err);
-      this.publishEvent({
-        type: 'agent.lifecycle',
-        ts: new Date().toISOString(),
-        agentId: targetAgentId,
-        mode: 'opencode_pty',
-        state: 'error',
-        detail,
-      });
-      throw err;
+      };
+      await this.bus.upsertTask(startedTask);
+
+      this.runningTasks.set(taskId, targetAgentId);
+      this.agentActiveTask.set(targetAgentId, taskId);
+      this.taskBaseBranches.set(taskId, gitProbe.defaultBranch && gitProbe.defaultBranch !== 'HEAD' ? gitProbe.defaultBranch : 'main');
+      await this.notifyBoardChanged();
+
+      const sprintBudgetLedger = startedTask.sprintId ? this.sprintLedgers.get(startedTask.sprintId) : undefined;
+      const maxTurns = startedTask.sprintId ? this.sprintMaxTurns.get(startedTask.sprintId) : undefined;
+      const isLeadAgent = Boolean(findRoleTemplate(agent.roleId)?.isOrchestrator);
+
+      if (agent.executionMode === 'native_byok' || input.provider !== undefined) {
+        const model = input.model?.trim() || agent.model || DEFAULT_MODEL_BY_PROVIDER[effectiveProvider];
+        const { systemPrompt, initialPrompt } = buildRolePrompts(
+          agent,
+          startedTask,
+          worktreePath,
+          branchName,
+          input.promptOverride,
+          followUpContext,
+        );
+
+        const bgPromise = this.runDispatchedNativeTask({
+          agent,
+          taskId,
+          providerId: effectiveProvider,
+          model,
+          worktreeOwnerId,
+          worktreePath,
+          systemPrompt,
+          initialPrompt,
+          isLeadAgent,
+          budgetLedger: sprintBudgetLedger,
+          maxTurns,
+          baseBranch: this.taskBaseBranches.get(taskId) ?? 'main',
+        });
+        this.activeRunPromises.add(bgPromise);
+        void bgPromise.finally(() => {
+          this.activeRunPromises.delete(bgPromise);
+        });
+
+        return {
+          started: true,
+          mode: 'native_byok',
+          agentId: targetAgentId,
+          taskId,
+          worktreePath,
+          branchName,
+        };
+      }
+
+      if (agent.executionMode === 'agy_cli') {
+        const { systemPrompt, initialPrompt } = buildRolePrompts(
+          agent,
+          startedTask,
+          worktreePath,
+          branchName,
+          input.promptOverride,
+          followUpContext,
+        );
+        const convKey = `${targetAgentId}:${taskId}`;
+        const existingConv = this.agyConversations.get(convKey);
+        const prompt = existingConv
+          ? initialPrompt
+          : `${systemPrompt}\n\n---\n\n${initialPrompt}`;
+
+        const bgPromise = this.runDispatchedAgyTask({
+          agent,
+          taskId,
+          worktreeOwnerId,
+          worktreePath,
+          prompt,
+          model: input.model ?? agent.model,
+          conversationId: existingConv,
+          baseBranch: this.taskBaseBranches.get(taskId) ?? 'main',
+        });
+        this.activeRunPromises.add(bgPromise);
+        void bgPromise.finally(() => {
+          this.activeRunPromises.delete(bgPromise);
+        });
+
+        return {
+          started: true,
+          mode: 'agy_cli',
+          agentId: targetAgentId,
+          taskId,
+          worktreePath,
+          branchName,
+        };
+      }
+
+      // Mode B: OpenCode CLI ConPTY session
+      try {
+        await this.bus.sendTaskMail({
+          taskId,
+          fromAgentId: 'founder',
+          toAgentId: targetAgentId,
+          speechAct: 'assign',
+          subject: `Execute ${taskId}: ${startedTask.title}`,
+          body: input.promptOverride || startedTask.description || `Work inside ${worktreePath} (${branchName}).`,
+        });
+        await this.ptyRunner.startSession({
+          agentId: targetAgentId,
+          taskId,
+          worktreeRoot: worktreePath,
+        });
+        return {
+          started: true,
+          mode: 'opencode_pty',
+          agentId: targetAgentId,
+          taskId,
+          worktreePath,
+          branchName,
+        };
+      } catch (err) {
+        this.runningTasks.delete(taskId);
+        this.agentActiveTask.delete(targetAgentId);
+        this.taskBaseBranches.delete(taskId);
+        await this.bus.upsertTask({
+          ...startedTask,
+          column: task.column === 'in_progress' ? 'todo' : task.column,
+          updatedAt: new Date().toISOString(),
+        }).catch(() => undefined);
+        await this.notifyBoardChanged().catch(() => undefined);
+        const detail = scrubSecrets(err instanceof Error ? err.message : String(err));
+        this.publishEvent({
+          type: 'agent.lifecycle',
+          ts: new Date().toISOString(),
+          agentId: targetAgentId,
+          mode: 'opencode_pty',
+          state: 'error',
+          detail,
+        });
+        throw err;
+      }
+    } finally {
+      this.pendingTaskDispatches.delete(taskId);
+      if (reservedAgentId) {
+        this.pendingAgentDispatches.delete(reservedAgentId);
+      }
     }
   }
 
+  private async detectAvailableByokProvider(preferred?: ProviderId): Promise<ProviderId | null> {
+    if (preferred) {
+      if (preferred === 'ollama') return 'ollama';
+      const hasVault = this.keyVault ? await this.keyVault.hasProviderKey(preferred).catch(() => false) : false;
+      const hasEnv = !hasVault && this.resolveApiKey ? Boolean(await this.resolveApiKey(preferred)) : false;
+      if (hasVault || hasEnv) return preferred;
+      return null;
+    }
+    for (const p of ALL_BYOK_PROVIDERS) {
+      const hasVault = this.keyVault ? await this.keyVault.hasProviderKey(p).catch(() => false) : false;
+      const hasEnv = !hasVault && this.resolveApiKey ? Boolean(await this.resolveApiKey(p)) : false;
+      if (hasVault || hasEnv) return p;
+    }
+    return null;
+  }
+
+  /** Hires clean engineering sprint roles ONLY without seeding dummy tasks. */
+  private async provisionSprintRoster(preferredProvider?: ProviderId, preferredModel?: string): Promise<AgentRosterEntry[]> {
+    const [initialRoster, agyBin, detectedByok] = await Promise.all([
+      this.bus.loadRoster(),
+      this.detectAgyBinaryFn().catch(() => null),
+      this.detectAvailableByokProvider(preferredProvider),
+    ]);
+
+    const runnable = initialRoster.agents.filter((a) => a.executionMode !== 'demo_scripted');
+    if (runnable.length > 0 && !preferredProvider) {
+      return runnable;
+    }
+
+    const mode = detectedByok
+      ? ('native_byok' as const)
+      : agyBin
+        ? ('agy_cli' as const)
+        : null;
+    if (!mode) {
+      return runnable;
+    }
+
+    const sprintRoles = [
+      { agentId: 'arjun-arch', roleId: 'engineering-lead', displayName: 'Arjun Mehta' },
+      { agentId: 'kabir-api', roleId: 'backend-systems-engineer', displayName: 'Kabir Sharma' },
+      { agentId: 'ananya-qa', roleId: 'qa-test-automation-engineer', displayName: 'Ananya Iyer' },
+    ];
+
+    const out: AgentRosterEntry[] = [...runnable];
+    for (const tpl of sprintRoles) {
+      const existing = initialRoster.agents.find((a) => a.agentId === tpl.agentId);
+      if (existing) {
+        if (!out.some((a) => a.agentId === existing.agentId) && existing.executionMode !== 'demo_scripted') {
+          out.push(existing);
+        }
+        continue;
+      }
+      const roleMeta = findRoleTemplate(tpl.roleId) ?? BHAARATXA_ROLE_TEMPLATES[0]!;
+      const created = await this.hireAgent({
+        agentId: tpl.agentId,
+        displayName: tpl.displayName,
+        roleId: tpl.roleId,
+        executionMode: mode,
+        ...(mode === 'native_byok' && detectedByok
+          ? {
+              provider: detectedByok,
+              model: preferredModel?.trim() || DEFAULT_MODEL_BY_PROVIDER[detectedByok],
+            }
+          : {}),
+        avatar: roleMeta.defaultAvatar,
+      });
+      out.push(created);
+    }
+    return out;
+  }
+
+  /**
+   * Validates Git, consent, budget, and BYOK/CLI readiness ATOMICALLY before mutating
+   * any board or roster state, then bootstraps an isolated sprint (`bw/sprint/<sprintId>`).
+   */
+  async dispatchSprintGoal(rawOrInput: string | DispatchSprintGoalInput): Promise<SprintGoalResult> {
+    const rawObj: DispatchSprintGoalInput =
+      typeof rawOrInput === 'string' ? { goal: rawOrInput } : rawOrInput;
+    const parsed = DispatchSprintGoalInputSchema.parse(rawObj);
+
+    if (parsed.maxUsd !== undefined && parsed.maxUsd <= 0 && !parsed.noBudget) {
+      throw new BhaaratxaError({
+        code: 'BW_INVALID_BUDGET',
+        what: '--max-usd must be greater than 0 unless --no-budget is explicitly supplied.',
+        fix: 'Specify a positive --max-usd value (default $5.00) or pass --no-budget.',
+        recovery: { safeToRetry: true, sideEffects: 'none' },
+      });
+    }
+
+    if (this.requireExecutionConsent) {
+      const consented = await this.osConfig.isExecutionConsentAccepted();
+      if (!consented) {
+        throw new BhaaratxaError({
+          code: 'BW_EXECUTION_CONSENT_REQUIRED',
+          what: 'Execution safety consent must be accepted before launching a sprint.',
+          fix: 'Run "bw consent accept" or pass "--accept-execution-consent" (or confirm Studio Readiness in Desktop).',
+          docsAnchor: 'bw_execution_consent_required',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
+      }
+    }
+
+    const gitProbe = await probeGitWorkspace(this.bus.projectRoot);
+    if (!gitProbe.isGitRepo || !gitProbe.hasHeadCommit) {
+      throw new BhaaratxaError({
+        code: !gitProbe.isGitRepo ? 'BW_NOT_GIT_REPO' : 'BW_NO_HEAD_COMMIT',
+        what: 'Workspace is not an initialized Git repository with a baseline commit.',
+        fix: 'Run "bw init" / "git init" + initial commit before starting a sprint.',
+        recovery: { safeToRetry: true, sideEffects: 'none' },
+      });
+    }
+
+    const existingRoster = await this.bus.loadRoster();
+    const existingRunnable = existingRoster.agents.filter((a) => a.executionMode !== 'demo_scripted');
+    const detectedByok = await this.detectAvailableByokProvider(parsed.provider);
+    const agyAvailable = existingRunnable.some((a) => a.executionMode === 'agy_cli' || a.executionMode === 'opencode_pty')
+      ? true
+      : Boolean(await this.detectAgyBinaryFn().catch(() => null));
+
+    if (
+      (parsed.provider && !detectedByok) ||
+      (existingRunnable.length === 0 && !detectedByok && !agyAvailable)
+    ) {
+      throw new BhaaratxaError({
+        code: 'BW_NO_PROVIDER_OR_RUNTIME',
+        what: parsed.provider
+          ? `No API key or credentials found for provider "${parsed.provider}".`
+          : 'No AI provider key (AiRouter/Gemini/OpenAI/Anthropic/OpenRouter/Groq) or CLI runtime is configured.',
+        fix: 'Open "API Keys & Settings" to configure a BYOK key or set AIROUTER_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY.',
+        docsAnchor: 'bw_no_provider_or_runtime',
+        recovery: { safeToRetry: true, sideEffects: 'none' },
+      });
+    }
+
+    const runnable = await this.provisionSprintRoster(parsed.provider, parsed.model);
+    if (runnable.length === 0) {
+      throw new BhaaratxaError({
+        code: 'BW_NO_PROVIDER_OR_RUNTIME',
+        what: 'Unable to provision any runnable sprint agent.',
+        fix: 'Configure a BYOK key or local Ollama/CLI agent and retry.',
+        recovery: { safeToRetry: true, sideEffects: 'none' },
+      });
+    }
+
+    const leadAgent =
+      runnable.find((a) => findRoleTemplate(a.roleId)?.isOrchestrator) ??
+      runnable[0]!;
+    const peerReviewer = runnable.find((a) => a.agentId !== leadAgent.agentId) ?? null;
+
+    const sprintId = `sp_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 6)}`;
+    const maxUsd = parsed.noBudget ? null : (parsed.maxUsd ?? 5.0);
+    const maxConcurrent = parsed.maxConcurrentAgents ?? 3;
+    const osCfg = await this.osConfig.load();
+
+    const ledger = new SprintBudgetLedger({
+      sprintId,
+      maxUsd,
+      maxTokens: parsed.maxTokens ?? null,
+      pricingOverrides: osCfg.pricingOverrides,
+      onBreach: (reason) => {
+        void this.cancelSprint(sprintId, reason);
+      },
+    });
+    this.sprintLedgers.set(sprintId, ledger);
+    this.sprintMaxConcurrent.set(sprintId, maxConcurrent);
+    if (parsed.maxTurns !== undefined) {
+      this.sprintMaxTurns.set(sprintId, parsed.maxTurns);
+    }
+
+    await this.setAutoSwarmEnabled(true);
+    const rootTask = await this.bus.createTaskLocked({
+      title: `Sprint: ${parsed.goal.slice(0, 72)}`,
+      description: parsed.goal,
+      column: 'todo',
+      priority: 'P0',
+      assigneeId: leadAgent.agentId,
+      reviewerId: peerReviewer?.agentId ?? null,
+      dependsOn: [],
+      sprintId,
+    }, `Initialize sprint ${sprintId}`);
+    this.pendingSprintRoots.add(rootTask.id);
+
+    const teamSummary = runnable
+      .map((a) => `- ${a.agentId} (${a.displayName}, role=${a.roleId}, mode=${a.executionMode})`)
+      .join('\n');
+
+    const orchestrationPrompt = [
+      `AUTONOMOUS SPRINT GOAL (${rootTask.id} / ${sprintId}):\n${parsed.goal}`,
+      `Available Team Roster:\n${teamSummary}`,
+      [
+        'Execution Protocol:',
+        '1. Inspect the repository layout cleanly first (list_dir, read_file, git_status).',
+        runnable.length > 1
+          ? '2. For multi-part features, call create_task for independent specialist subtasks (leave dependsOn empty when subtasks modify separate files cleanly so they run in parallel; reserve dependsOn strictly for sequential blockers) and immediately wake each assignee via send_task_mail(speechAct="assign").'
+          : '2. Implement the requested goal directly inside your isolated worktree cleanly.',
+        '3. Verify edits with single read/test commands (e.g. npm test, npm run typecheck, vitest run, pytest) and update memory with architectural decisions.',
+        '4. Leave all verified branches clean in Review for operator Merge approval.',
+      ].join('\n'),
+    ].join('\n\n');
+
+    let dispatched: DispatchTaskResult;
+    try {
+      dispatched = await this.dispatchTask({
+        taskId: rootTask.id,
+        agentId: leadAgent.agentId,
+        ...(parsed.provider ? { provider: parsed.provider } : {}),
+        ...(parsed.model ? { model: parsed.model } : {}),
+        promptOverride: orchestrationPrompt,
+      });
+    } finally {
+      this.pendingSprintRoots.delete(rootTask.id);
+    }
+
+    return {
+      sprintId,
+      rootTaskId: rootTask.id,
+      leadAgentId: leadAgent.agentId,
+      spawnedTaskIds: [rootTask.id],
+      status: 'dispatched',
+      summary: `Dispatched sprint ${sprintId} root task ${rootTask.id} to ${leadAgent.displayName}.`,
+      dispatched,
+    };
+  }
+
+  /** Stops all active workers in a sprint (used by Cancel button and budget hard-cap). */
+  async cancelSprint(sprintId: string, reason = 'Sprint cancelled'): Promise<number> {
+    const safeSprintId = SafeEntityIdSchema.parse(sprintId);
+    const board = await this.bus.loadBoard().catch(() => null);
+    if (!board) return 0;
+
+    let cancelled = 0;
+    const sprintTasks = board.tasks.filter((t) => t.sprintId === safeSprintId);
+    for (const task of sprintTasks) {
+      const runningAgent = this.runningTasks.get(task.id);
+      if (runningAgent) {
+        cancelled += 1;
+        await this.stopAgent(runningAgent, reason).catch(() => undefined);
+      }
+    }
+    this.publishEvent({
+      type: 'agent.lifecycle',
+      ts: new Date().toISOString(),
+      agentId: 'system-bus',
+      mode: 'native_byok',
+      state: 'stopped',
+      detail: `${safeSprintId}: ${reason}`,
+    });
+    return cancelled;
+  }
+
+  async getSprintDiff(sprintId: string): Promise<WorktreeDiffSummary> {
+    const safeSprintId = SafeEntityIdSchema.parse(sprintId);
+    const diff = await this.worktrees.readSprintDiff(safeSprintId);
+    return { taskId: safeSprintId, ...diff };
+  }
+
+  /** Merges `bw/sprint/<sprintId>` into base branch cleanly and marks settled sprint review tasks `done`. */
+  async mergeSprint(sprintId: string, targetBranch?: string): Promise<WorktreeMergeResult> {
+    const safeSprintId = SafeEntityIdSchema.parse(sprintId);
+    const board = await this.bus.loadBoard();
+    const active = board.tasks.find((t) => t.sprintId === safeSprintId && this.runningTasks.has(t.id));
+    if (active) {
+      throw new Error(`Stop active sprint task "${active.id}" before merging ${buildSprintBranchName(safeSprintId)}.`);
+    }
+
+    const res = await this.worktrees.mergeSprintToBase(safeSprintId, targetBranch);
+    if (res.merged) {
+      const now = new Date().toISOString();
+      await this.bus.withBoardLock(async () => {
+        const latest = await this.bus.loadBoard();
+        const nextTasks = latest.tasks.map((t) =>
+          t.sprintId === safeSprintId && (t.column === 'review' || t.column === 'in_progress')
+            ? { ...t, column: 'done' as const, worktreeRetained: false, updatedAt: now }
+            : t,
+        );
+        await this.bus.saveBoardLocked({ ...latest, tasks: nextTasks }, `Merge sprint ${safeSprintId}`);
+      });
+      for (const t of board.tasks) {
+        if (t.sprintId === safeSprintId && t.worktreeBranch) {
+          const owner = resolveTaskWorktreeAgentId(t, this.runningTasks);
+          if (owner) {
+            await this.worktrees.discardWorktree(owner, t.id).catch(() => undefined);
+          }
+        }
+      }
+      await this.notifyBoardChanged();
+    }
+    return res;
+  }
+
+  async discardSprint(sprintId: string): Promise<WorktreeDiscardResult> {
+    const safeSprintId = SafeEntityIdSchema.parse(sprintId);
+    await this.cancelSprint(safeSprintId, 'Sprint discarded');
+    const board = await this.bus.loadBoard();
+    for (const t of board.tasks) {
+      if (t.sprintId === safeSprintId && t.worktreeBranch) {
+        const owner = resolveTaskWorktreeAgentId(t, this.runningTasks);
+        if (owner) {
+          await this.worktrees.discardWorktree(owner, t.id).catch(() => undefined);
+        }
+      }
+    }
+    const res = await this.worktrees.discardSprint(safeSprintId);
+    await this.bus.withBoardLock(async () => {
+      const latest = await this.bus.loadBoard();
+      const nextTasks = latest.tasks.map((t) => {
+        if (t.sprintId !== safeSprintId) return t;
+        const cleaned = { ...t, worktreeRetained: false, updatedAt: new Date().toISOString() };
+        delete cleaned.worktreeBranch;
+        delete cleaned.worktreePath;
+        return cleaned;
+      });
+      await this.bus.saveBoardLocked({ ...latest, tasks: nextTasks }, `Discard sprint ${safeSprintId}`);
+    });
+    await this.notifyBoardChanged();
+    return res;
+  }
+
+  /**
+   * Tests provider connectivity via zero-token `/models` or auth probes FIRST (10s timeout)
+   * with secret scrubbing and mandatory error codes, falling back to minimal ping only if needed.
+   */
+  async testProviderConnection(
+    providerOrInput: ProviderId | TestProviderConnectionInput,
+    modelOverride?: string,
+  ): Promise<ProviderConnectionTestResult> {
+    const input =
+      typeof providerOrInput === 'string'
+        ? TestProviderConnectionInputSchema.parse({ provider: providerOrInput, model: modelOverride })
+        : TestProviderConnectionInputSchema.parse(providerOrInput);
+
+    const providerId = input.provider;
+    const model = input.model?.trim() || DEFAULT_MODEL_BY_PROVIDER[providerId];
+    const apiKey =
+      input.apiKey?.trim() ||
+      (this.keyVault ? await this.keyVault.getDecryptedProviderKey(providerId) : null) ||
+      (this.resolveApiKey ? await this.resolveApiKey(providerId) : null);
+
+    if (providerId !== 'ollama' && (!apiKey || apiKey.trim().length === 0)) {
+      return {
+        ok: false,
+        provider: providerId,
+        model,
+        latencyMs: 0,
+        code: 'BW_MISSING_API_KEY',
+        detail: `No API key saved in KeyVault or environment for "${providerId}".`,
+      };
+    }
+
+    const startedAt = Date.now();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10_000);
+    try {
+      const probeResult = await this.runZeroTokenProviderProbe(providerId, apiKey, input.customEndpoint, ctrl.signal);
+      if (probeResult !== null) {
+        return {
+          ...probeResult,
+          model,
+          latencyMs: Math.max(1, Date.now() - startedAt),
+        };
+      }
+
+      const adapter = this.adapters.get(providerId);
+      if (!adapter) {
+        return {
+          ok: false,
+          provider: providerId,
+          model,
+          latencyMs: 0,
+          code: 'BW_UNKNOWN_PROVIDER',
+          detail: `No adapter registered for "${providerId}".`,
+        };
+      }
+
+      let replyText = '';
+      for await (const chunk of adapter.streamTurn(
+        {
+          model,
+          systemPrompt: 'Reply with OK.',
+          messages: [{ role: 'user', content: 'ping' }],
+          tools: [],
+          maxTokens: 16,
+          temperature: 0,
+        },
+        apiKey,
+        ctrl.signal,
+      )) {
+        if (chunk.textDelta) {
+          replyText += chunk.textDelta;
+          break;
+        }
+      }
+      return {
+        ok: true,
+        provider: providerId,
+        model,
+        latencyMs: Math.max(1, Date.now() - startedAt),
+        detail: replyText.trim() ? `Connected (${model})` : `Connected cleanly (${model})`,
+      };
+    } catch (err) {
+      const msg = scrubSecrets(err instanceof Error ? err.message : String(err));
+      const isTimeout = err instanceof Error && (err.name === 'AbortError' || /timed out|abort/i.test(msg));
+      const isAuth = /401|403|unauthorized|invalid.*key/i.test(msg);
+      const isRate = /429|rate limit/i.test(msg);
+      return {
+        ok: false,
+        provider: providerId,
+        model,
+        latencyMs: Math.max(1, Date.now() - startedAt),
+        code: isTimeout ? 'BW_TIMEOUT' : isAuth ? 'BW_AUTH_FAILED' : isRate ? 'BW_RATE_LIMITED' : 'BW_PROVIDER_ERROR',
+        detail: msg.slice(0, 240),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async runZeroTokenProviderProbe(
+    providerId: ProviderId,
+    apiKey: string | null,
+    customEndpoint: string | undefined,
+    signal: AbortSignal,
+  ): Promise<{ ok: boolean; provider: ProviderId; detail: string; code?: string } | null> {
+    if (providerId === 'ollama') {
+      const base = resolveOllamaEndpoint(customEndpoint).replace(/\/api\/chat$/, '/api/tags');
+      const safeUrl = assertSafeOllamaEndpoint(base, Boolean(customEndpoint));
+      const res = await this.fetchFn(safeUrl, { method: 'GET', signal });
+      if (!res.ok) {
+        const body = scrubSecrets(await res.text().catch(() => ''));
+        return {
+          ok: false,
+          provider: 'ollama',
+          code: `BW_HTTP_${res.status}`,
+          detail: `Ollama probe HTTP ${res.status}: ${body.slice(0, 180)}`,
+        };
+      }
+      return { ok: true, provider: 'ollama', detail: 'Connected to local Ollama /api/tags' };
+    }
+
+    const headers: Record<string, string> = {};
+    let probeUrl: URL;
+    if (providerId === 'gemini') {
+      probeUrl = assertAllowedCloudEndpoint(
+        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
+        new Set(['generativelanguage.googleapis.com']),
+      );
+      headers['x-goog-api-key'] = apiKey!;
+    } else if (providerId === 'anthropic') {
+      probeUrl = assertAllowedCloudEndpoint(
+        'https://api.anthropic.com/v1/models',
+        new Set(['api.anthropic.com']),
+      );
+      headers['x-api-key'] = apiKey!;
+      headers['anthropic-version'] = '2023-06-01';
+    } else {
+      const modelUrlMap: Record<'openai' | 'openrouter' | 'groq' | 'airouter', { url: string; host: string }> = {
+        openai: { url: 'https://api.openai.com/v1/models', host: 'api.openai.com' },
+        openrouter: { url: 'https://openrouter.ai/api/v1/models', host: 'openrouter.ai' },
+        groq: { url: 'https://api.groq.com/openai/v1/models', host: 'api.groq.com' },
+        airouter: { url: 'https://api.airouter.in/v1/models', host: 'api.airouter.in' },
+      };
+      const entry = modelUrlMap[providerId];
+      probeUrl = assertAllowedCloudEndpoint(entry.url, new Set([entry.host]));
+      headers.Authorization = `Bearer ${apiKey!}`;
+    }
+
+    try {
+      const res = await this.fetchFn(probeUrl, { method: 'GET', headers, signal });
+      if (res.ok) {
+        return { ok: true, provider: providerId, detail: `Verified auth (${providerId} /models)` };
+      }
+      if (res.status === 401 || res.status === 403) {
+        const body = scrubSecrets(await res.text().catch(() => ''));
+        return {
+          ok: false,
+          provider: providerId,
+          code: 'BW_AUTH_FAILED',
+          detail: scrubSecrets(`${providerId} HTTP ${res.status}: ${body.slice(0, 180)}`),
+        };
+      }
+      if (res.status === 429) {
+        return { ok: false, provider: providerId, code: 'BW_RATE_LIMITED', detail: `${providerId} rate-limited (HTTP 429)` };
+      }
+      if (res.status === 404 || res.status === 405) {
+        return null;
+      }
+      const errText = scrubSecrets(await res.text().catch(() => ''));
+      return {
+        ok: false,
+        provider: providerId,
+        code: `BW_HTTP_${res.status}`,
+        detail: `${providerId} HTTP ${res.status}: ${errText.slice(0, 180)}`,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Exports strictly allowlisted, redacted workspace diagnostics to `outputPath` (no keys/prompts/env). */
+  async exportDiagnosticBundle(options?: { outputPath?: string }): Promise<DiagnosticBundleResult> {
+    const emptyKeys: ConfiguredSecretSummary[] = [];
+    const [preflight, board, roster, configuredKeys, license, osState] = await Promise.all([
+      runSystemPreflight({ safeStorageAvailable: false, startupError: null }),
+      this.bus.loadBoard(),
+      this.bus.loadRoster(),
+      this.keyVault ? this.keyVault.listConfigured().catch(() => emptyKeys) : Promise.resolve(emptyKeys),
+      this.getLicenseStatus(),
+      this.getOsConfigState(),
+    ]);
+
+    let recentEvents: string[] = [];
+    let redactedCount = 0;
+    const eventsPath = path.join(this.bus.busRoot, 'events.jsonl');
+    if (fs.existsSync(eventsPath)) {
+      const raw = await fs.promises.readFile(eventsPath, 'utf8').catch(() => '');
+      const lines = raw.split(/\r?\n/).filter(Boolean).slice(-40);
+      recentEvents = lines.map((line) => {
+        const clean = scrubSecrets(line);
+        if (clean !== line) redactedCount += 1;
+        return clean;
+      });
+    }
+
+    const bundle = {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      platform: `${os.platform()} ${os.release()} (${os.arch()})`,
+      nodeVersion: process.version,
+      preflight,
+      license: { valid: license.valid, tier: license.tier, reason: license.reason ?? 'none' },
+      osConfig: {
+        executionConsentAccepted: osState.executionConsentAccepted,
+        allowPrerelease: osState.allowPrerelease,
+        trustedRepoCount: osState.trustedRepoPaths.length,
+      },
+      configuredProviders: configuredKeys.map((k) => ({
+        provider: k.provider,
+        maskedLast4: k.maskedLast4,
+        isEncrypted: k.isEncrypted,
+      })),
+      rosterSummary: roster.agents.map((a) => ({
+        agentId: a.agentId,
+        roleId: a.roleId,
+        executionMode: a.executionMode,
+        provider: a.provider ?? null,
+      })),
+      boardSummary: {
+        revision: board.revision,
+        taskCount: board.tasks.length,
+        tasks: board.tasks.map((t) => ({
+          id: t.id,
+          column: t.column,
+          priority: t.priority,
+          sprintId: t.sprintId ?? null,
+          dependsOn: t.dependsOn,
+        })),
+      },
+      recentEvents,
+    };
+
+    const payload = `${JSON.stringify(bundle, null, 2)}\n`;
+    const targetPath =
+      options?.outputPath ??
+      path.join(this.osConfig.configDir, `diagnostics-${Date.now()}.json`);
+    await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+    await writeAtomic(targetPath, payload);
+    return {
+      cancelled: false,
+      filePath: targetPath,
+      exportedAt: bundle.exportedAt,
+      bytes: Buffer.byteLength(payload, 'utf8'),
+      redactedCount,
+    };
+  }
+
+  async getOsConfigState(): Promise<OsConfigState> {
+    const doc = await this.osConfig.load();
+    const trustedRepoPaths = Object.values(doc.trustedRepos)
+      .filter((r) => r.allowRepoTests)
+      .map((r) => r.canonicalPath);
+    const repoKey = canonicalizeRepoPath(this.bus.projectRoot);
+    return {
+      executionConsentAccepted:
+        process.env.BHAARATXA_ACCEPT_EXECUTION_CONSENT === '1' || doc.executionConsentAccepted,
+      executionConsentAcceptedAt: doc.executionConsentAcceptedAt,
+      skippedUpdateVersion: doc.skippedUpdateVersion,
+      allowPrerelease: doc.allowPrerelease,
+      trustedRepoPaths: trustedRepoPaths.includes(repoKey) ? trustedRepoPaths : trustedRepoPaths,
+      safeCommands: doc.safeCommands,
+      configPath: this.osConfig.configPath,
+    };
+  }
+
   private releaseActiveRunSlots(agentId: string, taskId: string): void {
-    this.agentAborts.delete(agentId);
+    const key = getAbortKey(agentId, taskId);
+    this.agentAborts.delete(key);
     this.runningTasks.delete(taskId);
     if (this.agentActiveTask.get(agentId) === taskId) {
       this.agentActiveTask.delete(agentId);
@@ -726,18 +1439,79 @@ export class UnifiedAgentRuntime {
     this.taskBaseBranches.delete(taskId);
   }
 
+  private async finalizeAndSettleWorkerTask(params: {
+    taskId: string;
+    worktreeOwnerId: string;
+    baseBranch: string;
+    completed: boolean;
+    haltedByBreaker: boolean;
+  }): Promise<void> {
+    const finalize = await this.worktrees
+      .finalizeWorktree(params.worktreeOwnerId, params.taskId, params.baseBranch)
+      .catch(() => null);
+
+    if (this.shuttingDown) {
+      return;
+    }
+
+    const board = await this.bus.loadBoard();
+    const cur = board.tasks.find((t) => t.id === params.taskId);
+    if (!cur || cur.column !== 'in_progress') {
+      return;
+    }
+
+    let nextColumn: BoardTask['column'] = params.completed && !params.haltedByBreaker ? 'review' : 'blocked';
+    let nextDescription = cur.description;
+
+    if (nextColumn === 'review' && cur.sprintId && cur.worktreeBranch) {
+      const sprintMerge = await this.worktrees
+        .mergeSubtaskIntoSprint(params.worktreeOwnerId, params.taskId, cur.sprintId, params.baseBranch)
+        .catch((err) => ({
+          merged: false,
+          sprintBranch: buildSprintBranchName(cur.sprintId!),
+          sprintWorktreePath: '',
+          subtaskBranch: cur.worktreeBranch!,
+          autoCommitted: false,
+          conflict: false,
+          conflictFiles: [] as string[],
+          reason: err instanceof Error ? err.message : String(err),
+        }));
+
+      if (!sprintMerge.merged) {
+        nextColumn = 'blocked';
+        const conflictNote = sprintMerge.conflictFiles.length > 0
+          ? `Sprint merge conflict on ${sprintMerge.conflictFiles.join(', ')}`
+          : sprintMerge.reason ?? 'Sprint integration merge failed';
+        nextDescription = `${cur.description}\n\n[sprint-integration] ${conflictNote}`;
+      }
+    }
+
+    await this.bus.upsertTask({
+      ...cur,
+      column: nextColumn,
+      description: nextDescription,
+      worktreeRetained: finalize?.worktreeRetained || cur.worktreeRetained,
+      updatedAt: new Date().toISOString(),
+    });
+    await this.notifyBoardChanged();
+  }
+
   private async runDispatchedNativeTask(params: {
     agent: AgentRosterEntry;
     taskId: string;
     providerId: ProviderId;
     model: string;
+    worktreeOwnerId: string;
     worktreePath: string;
     systemPrompt: string;
     initialPrompt: string;
+    isLeadAgent?: boolean;
+    budgetLedger?: SprintBudgetLedger;
+    maxTurns?: number;
     baseBranch: string;
   }): Promise<void> {
     const controller = new AbortController();
-    this.agentAborts.set(params.agent.agentId, controller);
+    this.agentAborts.set(getAbortKey(params.agent.agentId, params.taskId), controller);
 
     try {
       const run = await this.nativeRunner.runTask(params.providerId, {
@@ -747,33 +1521,23 @@ export class UnifiedAgentRuntime {
         model: params.model,
         systemPrompt: params.systemPrompt,
         initialPrompt: params.initialPrompt,
+        isLeadAgent: params.isLeadAgent,
+        budgetLedger: params.budgetLedger,
+        maxTurns: params.maxTurns,
         signal: controller.signal,
       });
 
-      const finalize = await this.worktrees.finalizeWorktree(
-        params.agent.agentId,
-        params.taskId,
-        params.baseBranch,
-      );
-
       this.releaseActiveRunSlots(params.agent.agentId, params.taskId);
-
-      if (!this.shuttingDown) {
-        const board = await this.bus.loadBoard();
-        const cur = board.tasks.find((t) => t.id === params.taskId);
-        if (cur && cur.column === 'in_progress') {
-          await this.bus.upsertTask({
-            ...cur,
-            column: run.completed && !run.haltedByBreaker ? 'review' : 'blocked',
-            worktreeRetained: finalize.worktreeRetained || cur.worktreeRetained,
-            updatedAt: new Date().toISOString(),
-          });
-          await this.notifyBoardChanged();
-        }
-      }
+      await this.finalizeAndSettleWorkerTask({
+        taskId: params.taskId,
+        worktreeOwnerId: params.worktreeOwnerId,
+        baseBranch: params.baseBranch,
+        completed: run.completed,
+        haltedByBreaker: run.haltedByBreaker,
+      });
     } catch (err) {
       this.releaseActiveRunSlots(params.agent.agentId, params.taskId);
-      const detail = err instanceof Error ? err.message : String(err);
+      const detail = scrubSecrets(err instanceof Error ? err.message : String(err));
       this.publishEvent({
         type: 'agent.lifecycle',
         ts: new Date().toISOString(),
@@ -782,18 +1546,13 @@ export class UnifiedAgentRuntime {
         state: 'error',
         detail,
       });
-      if (!this.shuttingDown) {
-        const board = await this.bus.loadBoard();
-        const cur = board.tasks.find((t) => t.id === params.taskId);
-        if (cur && cur.column === 'in_progress') {
-          await this.bus.upsertTask({
-            ...cur,
-            column: 'blocked',
-            updatedAt: new Date().toISOString(),
-          }).catch(() => undefined);
-          await this.notifyBoardChanged().catch(() => undefined);
-        }
-      }
+      await this.finalizeAndSettleWorkerTask({
+        taskId: params.taskId,
+        worktreeOwnerId: params.worktreeOwnerId,
+        baseBranch: params.baseBranch,
+        completed: false,
+        haltedByBreaker: true,
+      }).catch(() => undefined);
     } finally {
       this.releaseActiveRunSlots(params.agent.agentId, params.taskId);
       if (this.autoSwarmEnabled && !this.shuttingDown) {
@@ -805,6 +1564,7 @@ export class UnifiedAgentRuntime {
   private async runDispatchedAgyTask(params: {
     agent: AgentRosterEntry;
     taskId: string;
+    worktreeOwnerId: string;
     worktreePath: string;
     prompt: string;
     model?: string;
@@ -812,7 +1572,7 @@ export class UnifiedAgentRuntime {
     baseBranch: string;
   }): Promise<void> {
     const controller = new AbortController();
-    this.agentAborts.set(params.agent.agentId, controller);
+    this.agentAborts.set(getAbortKey(params.agent.agentId, params.taskId), controller);
 
     try {
       const run = await this.agyRunner.runTask({
@@ -829,30 +1589,17 @@ export class UnifiedAgentRuntime {
         this.agyConversations.set(`${params.agent.agentId}:${params.taskId}`, run.conversationId);
       }
 
-      const finalize = await this.worktrees.finalizeWorktree(
-        params.agent.agentId,
-        params.taskId,
-        params.baseBranch,
-      );
-
       this.releaseActiveRunSlots(params.agent.agentId, params.taskId);
-
-      if (!this.shuttingDown) {
-        const board = await this.bus.loadBoard();
-        const cur = board.tasks.find((t) => t.id === params.taskId);
-        if (cur && cur.column === 'in_progress') {
-          await this.bus.upsertTask({
-            ...cur,
-            column: run.completed && !run.haltedByBreaker ? 'review' : 'blocked',
-            worktreeRetained: finalize.worktreeRetained || cur.worktreeRetained,
-            updatedAt: new Date().toISOString(),
-          });
-          await this.notifyBoardChanged();
-        }
-      }
+      await this.finalizeAndSettleWorkerTask({
+        taskId: params.taskId,
+        worktreeOwnerId: params.worktreeOwnerId,
+        baseBranch: params.baseBranch,
+        completed: run.completed,
+        haltedByBreaker: run.haltedByBreaker,
+      });
     } catch (err) {
       this.releaseActiveRunSlots(params.agent.agentId, params.taskId);
-      const detail = err instanceof Error ? err.message : String(err);
+      const detail = scrubSecrets(err instanceof Error ? err.message : String(err));
       this.publishEvent({
         type: 'agent.lifecycle',
         ts: new Date().toISOString(),
@@ -861,18 +1608,13 @@ export class UnifiedAgentRuntime {
         state: 'error',
         detail,
       });
-      if (!this.shuttingDown) {
-        const board = await this.bus.loadBoard();
-        const cur = board.tasks.find((t) => t.id === params.taskId);
-        if (cur && cur.column === 'in_progress') {
-          await this.bus.upsertTask({
-            ...cur,
-            column: 'blocked',
-            updatedAt: new Date().toISOString(),
-          }).catch(() => undefined);
-          await this.notifyBoardChanged().catch(() => undefined);
-        }
-      }
+      await this.finalizeAndSettleWorkerTask({
+        taskId: params.taskId,
+        worktreeOwnerId: params.worktreeOwnerId,
+        baseBranch: params.baseBranch,
+        completed: false,
+        haltedByBreaker: true,
+      }).catch(() => undefined);
     } finally {
       this.releaseActiveRunSlots(params.agent.agentId, params.taskId);
       if (this.autoSwarmEnabled && !this.shuttingDown) {
@@ -895,18 +1637,18 @@ export class UnifiedAgentRuntime {
 
     const baseBranch = this.taskBaseBranches.get(taskId) ?? 'main';
     this.taskBaseBranches.delete(taskId);
-    const finalize = await this.worktrees.finalizeWorktree(info.agentId, taskId, baseBranch).catch(() => null);
     const board = await this.bus.loadBoard().catch(() => null);
     const cur = board?.tasks.find((t) => t.id === taskId);
-    if (cur && cur.column === 'in_progress') {
-      await this.bus.upsertTask({
-        ...cur,
-        column: info.exitCode === 0 ? 'review' : 'blocked',
-        ...(finalize?.worktreeRetained ? { worktreeRetained: true } : {}),
-        updatedAt: new Date().toISOString(),
-      }).catch(() => undefined);
-      await this.notifyBoardChanged().catch(() => undefined);
-    }
+    const worktreeOwnerId = cur ? (resolveTaskWorktreeAgentId(cur, this.runningTasks) ?? info.agentId) : info.agentId;
+
+    await this.finalizeAndSettleWorkerTask({
+      taskId,
+      worktreeOwnerId,
+      baseBranch,
+      completed: info.exitCode === 0,
+      haltedByBreaker: info.exitCode !== 0,
+    }).catch(() => undefined);
+
     if (this.autoSwarmEnabled && !this.shuttingDown) {
       void this.drainDeferredSwarmMails().catch(() => undefined);
     }
@@ -1008,7 +1750,43 @@ export class UnifiedAgentRuntime {
     return removed !== null;
   }
 
-  /** Deletes a Kanban task (stopping any live execution first), prunes clean empty worktrees, and clears blockers. */
+  /** Resolves an open task `humanQuestion` cleanly inside the board lock and wakes unblocked workers. */
+  async resolveHumanQuestion(taskId: string, questionId: string, answer: string): Promise<BoardTask> {
+    const safeTaskId = SafeEntityIdSchema.parse(taskId);
+    const saved = await this.bus.withBoardLock(async () => {
+      const board = await this.bus.loadBoard();
+      const task = board.tasks.find((t) => t.id === safeTaskId);
+      if (!task || !task.humanQuestion || task.humanQuestion.id !== questionId) {
+        throw new BhaaratxaError({
+          code: 'BW_QUESTION_NOT_FOUND',
+          what: `Open humanQuestion "${questionId}" not found on task "${safeTaskId}".`,
+          fix: 'Verify the taskId and questionId in .bhaaratxa/board.json.',
+          recovery: { safeToRetry: false, sideEffects: 'none' },
+        });
+      }
+      const nextColumn =
+        task.column === 'blocked'
+          ? (this.runningTasks.has(safeTaskId) ? 'in_progress' : 'todo')
+          : task.column;
+      const updated: BoardTask = {
+        ...task,
+        column: nextColumn,
+        humanQuestion: {
+          ...task.humanQuestion,
+          answer,
+          resolvedAt: new Date().toISOString(),
+        },
+        updatedAt: new Date().toISOString(),
+      };
+      const nextTasks = board.tasks.map((t) => (t.id === safeTaskId ? updated : t));
+      await this.bus.saveBoardLocked({ ...board, tasks: nextTasks }, `Resolve question ${questionId} on ${safeTaskId}`);
+      return updated;
+    });
+    await this.notifyBoardChanged();
+    return saved;
+  }
+
+  /** Deletes a Kanban task (stopping any live execution first), discarding its worktree/branch cleanly. */
   async deleteTask(taskId: string): Promise<boolean> {
     const safeId = SafeEntityIdSchema.parse(taskId);
     const boardBefore = await this.bus.loadBoard();
@@ -1021,9 +1799,7 @@ export class UnifiedAgentRuntime {
     if (deleted) {
       const wtAgentId = existingTask ? resolveTaskWorktreeAgentId(existingTask, this.runningTasks) : null;
       if (wtAgentId && existingTask?.worktreeBranch) {
-        const probe = await probeGitWorkspace(this.bus.projectRoot).catch(() => null);
-        const base = probe?.defaultBranch && probe.defaultBranch !== 'HEAD' ? probe.defaultBranch : 'main';
-        await this.worktrees.finalizeWorktree(wtAgentId, safeId, base).catch(() => undefined);
+        await this.worktrees.discardWorktree(wtAgentId, safeId).catch(() => undefined);
       }
       await this.notifyBoardChanged();
     }
@@ -1055,26 +1831,22 @@ export class UnifiedAgentRuntime {
   }
 
   private async performSeedGuidedDemo(): Promise<GuidedDemoSeedResult> {
-    const [license, initialRoster, initialBoard, agyBin, keys, hasEnvAirouter] = await Promise.all([
-      this.getLicenseStatus(),
+    const [initialRoster, initialBoard, agyBin, keys, detectedByok] = await Promise.all([
       this.bus.loadRoster(),
       this.bus.loadBoard(),
       resolveAgyBinary().catch(() => null),
       this.keyVault ? this.keyVault.listConfigured().catch(() => []) : Promise.resolve([]),
-      this.resolveApiKey
-        ? Promise.resolve(this.resolveApiKey('airouter')).then(Boolean).catch(() => false)
-        : Promise.resolve(false),
+      this.detectAvailableByokProvider(),
     ]);
 
-    const hasVaultAirouter = keys.some((k) => k.provider === 'airouter');
     const preferredMode =
-      hasVaultAirouter || hasEnvAirouter || keys.length > 0
+      detectedByok || keys.length > 0
         ? ('native_byok' as const)
         : agyBin
           ? ('agy_cli' as const)
           : ('demo_scripted' as const);
     const preferredProvider: ProviderId =
-      hasVaultAirouter || hasEnvAirouter ? 'airouter' : (keys[0]?.provider ?? 'airouter');
+      detectedByok ?? keys[0]?.provider ?? 'airouter';
 
     const starterTemplates = [
       { agentId: 'arjun-arch', roleId: 'engineering-lead', displayName: 'Arjun Mehta' },
@@ -1083,16 +1855,12 @@ export class UnifiedAgentRuntime {
     ];
 
     let agentsCreated = 0;
-    let currentCount = initialRoster.agents.length;
     const hiredIds: string[] = [];
 
     for (const tpl of starterTemplates) {
       if (initialRoster.agents.some((a) => a.agentId === tpl.agentId)) {
         hiredIds.push(tpl.agentId);
         continue;
-      }
-      if (!canHireAnotherAgent(currentCount, license.capabilities)) {
-        break;
       }
       const roleMeta = findRoleTemplate(tpl.roleId) ?? BHAARATXA_ROLE_TEMPLATES[0]!;
       const created = await this.hireAgent({
@@ -1106,7 +1874,6 @@ export class UnifiedAgentRuntime {
         avatar: roleMeta.defaultAvatar,
       });
       hiredIds.push(created.agentId);
-      currentCount += 1;
       agentsCreated += 1;
     }
 
@@ -1174,10 +1941,19 @@ export class UnifiedAgentRuntime {
     return { agentsCreated, tasksCreated };
   }
 
-  async stopAgent(agentId: string): Promise<void> {
+  async stopAgent(agentId: string, reason = 'Stopped by operator'): Promise<void> {
     const activeTaskId = this.agentActiveTask.get(agentId);
-    this.agentAborts.get(agentId)?.abort();
-    this.agentAborts.delete(agentId);
+    if (activeTaskId) {
+      const key = getAbortKey(agentId, activeTaskId);
+      this.agentAborts.get(key)?.abort();
+      this.agentAborts.delete(key);
+    }
+    for (const [key, ctrl] of [...this.agentAborts.entries()]) {
+      if (key.startsWith(`${agentId}:`)) {
+        ctrl.abort();
+        this.agentAborts.delete(key);
+      }
+    }
     this.agyRunner.stopAgent(agentId);
     if (activeTaskId) {
       this.runningTasks.delete(activeTaskId);
@@ -1203,7 +1979,7 @@ export class UnifiedAgentRuntime {
       agentId,
       mode: 'demo_scripted',
       state: 'stopped',
-      detail: 'Stopped by operator',
+      detail: reason,
     });
   }
 
@@ -1307,25 +2083,54 @@ export class UnifiedAgentRuntime {
     const roster = await this.bus.loadRoster().catch(() => null);
     if (!roster) return;
 
+    const activeCountForSprint = (sprintId: string): number => {
+      let count = 0;
+      for (const taskId of this.runningTasks.keys()) {
+        const t = board.tasks.find((item) => item.id === taskId);
+        if (t?.sprintId === sprintId) count += 1;
+      }
+      return count;
+    };
+
     for (const task of board.tasks) {
-      if (task.column !== 'todo' || !task.assigneeId || this.runningTasks.has(task.id)) {
+      if (
+        task.column !== 'todo' ||
+        !task.assigneeId ||
+        this.runningTasks.has(task.id) ||
+        this.pendingTaskDispatches.has(task.id) ||
+        this.pendingSprintRoots.has(task.id)
+      ) {
         continue;
       }
       if (task.humanQuestion && !task.humanQuestion.resolvedAt) {
         continue;
       }
-      const allDepsDone =
-        task.dependsOn.length > 0 &&
-        task.dependsOn.every((depId) => board.tasks.some((t) => t.id === depId && t.column === 'done'));
-      if (!allDepsDone) {
+
+      // Auto-dispatch unblocked dependency chains OR parallel sprint subtasks (dependsOn: [] with sprintId).
+      const isDependencyChain = task.dependsOn.length > 0;
+      const isSprintParallelSubtask = Boolean(task.sprintId);
+      if (!isDependencyChain && !isSprintParallelSubtask) {
         continue;
+      }
+      if (!areTaskDependenciesMet(task, board.tasks).met) {
+        continue;
+      }
+      if (task.sprintId) {
+        const cap = this.sprintMaxConcurrent.get(task.sprintId) ?? 3;
+        if (activeCountForSprint(task.sprintId) >= cap) {
+          continue;
+        }
       }
 
       const assignee = roster.agents.find((a) => a.agentId === task.assigneeId);
       if (!assignee || assignee.executionMode === 'demo_scripted') {
         continue;
       }
-      if (this.breaker.isExecutionHalted(assignee.agentId) || this.agentActiveTask.has(assignee.agentId)) {
+      if (
+        this.breaker.isExecutionHalted(assignee.agentId) ||
+        this.agentActiveTask.has(assignee.agentId) ||
+        this.pendingAgentDispatches.has(assignee.agentId)
+      ) {
         continue;
       }
 
@@ -1335,7 +2140,7 @@ export class UnifiedAgentRuntime {
         fromAgentId: 'system-bus',
         toAgentId: assignee.agentId,
         taskId: task.id,
-        trigger: 'dependency_unblocked',
+        trigger: isDependencyChain ? 'dependency_unblocked' : 'sprint_parallel',
       });
 
       await this.dispatchTask({ taskId: task.id, agentId: assignee.agentId }).catch(() => undefined);
@@ -1346,6 +2151,7 @@ export class UnifiedAgentRuntime {
     this.shuttingDown = true;
     this.busMailUnsubscribe?.();
     this.busMailUnsubscribe = null;
+    this.approvalGateUnsubscribe();
     for (const ctrl of this.agentAborts.values()) {
       ctrl.abort();
     }

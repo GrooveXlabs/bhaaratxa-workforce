@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import React from 'react';
 import type { AgentRosterEntry } from '@shared/busTypes';
@@ -44,10 +42,6 @@ export const LeftSidebar: React.FC = () => {
     const st = agentStreams[a.agentId]?.lifecycleState;
     return st === 'working' || st === 'spawning' || st === 'compacting' || st === 'waiting_approval';
   }).length;
-
-  const maxLabel = Number.isFinite(licenseStatus.capabilities.maxAgents)
-    ? `${roster.length}/${licenseStatus.capabilities.maxAgents}`
-    : `${roster.length}/∞`;
 
   const navItems: Array<{ id: WorkspaceNavTab; label: string; shortLabel: string; badge?: number }> = [
     { id: 'studio', label: 'Studio Floor', shortLabel: 'ST' },
@@ -115,7 +109,7 @@ export const LeftSidebar: React.FC = () => {
                 Bhaaratxa
               </div>
               <div style={{ fontSize: 10, fontFamily: 'var(--bw-font-mono)', color: 'var(--bw-text-muted)' }}>
-                v0.2.2 · {licenseStatus.tier.toUpperCase()}
+                v0.3.0 · {licenseStatus.tier.toUpperCase()}
               </div>
             </div>
           </div>
@@ -141,9 +135,13 @@ export const LeftSidebar: React.FC = () => {
             style={{ width: '100%', justifyContent: 'space-between', fontSize: 11, padding: '6px 10px' }}
             onClick={() => setSettingsModalOpen(true)}
           >
-            <span>{licenseStatus.tier === 'starter' ? 'Keys & Activate Pro' : 'Keys & License Vault'}</span>
-            <span data-testid="license-tier-badge" style={{ fontFamily: 'var(--bw-font-mono)', fontSize: 10 }}>
-              {maxLabel}
+            <span>API Keys &amp; Settings</span>
+            <span
+              data-testid="license-tier-badge"
+              title={`${roster.length} hired agents`}
+              style={{ fontFamily: 'var(--bw-font-mono)', fontSize: 10 }}
+            >
+              {roster.length}
             </span>
           </button>
           <button

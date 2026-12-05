@@ -1,10 +1,9 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import React, { useState } from 'react';
-import type { BoardTask, TaskColumn } from '@shared/busTypes';
+import { areTaskDependenciesMet, type BoardTask, type TaskColumn } from '@shared/busTypes';
+import type { WorktreeDiffSummary } from '@shared/ipc';
 import { useWorkforceStore } from '../store/workforceStore';
 import { GitSetupActions, GitSetupNotice } from './GitSetupBanner';
 
@@ -29,6 +28,9 @@ export const KanbanBoard: React.FC = () => {
     dispatchTask,
     mergeWorktree,
     discardWorktree,
+    getSprintDiff,
+    mergeSprint,
+    discardSprint,
     stopAgent,
     resolveQuestion,
     selectAgent,
@@ -38,6 +40,7 @@ export const KanbanBoard: React.FC = () => {
   const [newDescription, setNewDescription] = useState('');
   const [assigneeId, setAssigneeId] = useState<string>('');
   const [answerDrafts, setAnswerDrafts] = useState<Record<string, string>>({});
+  const [sprintDiffs, setSprintDiffs] = useState<Record<string, WorktreeDiffSummary>>({});
 
   const handleCreate = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
@@ -92,10 +95,7 @@ export const KanbanBoard: React.FC = () => {
     const assignee = roster.find((r) => r.agentId === task.assigneeId);
     const isRunning = runningTaskIds.includes(task.id);
     const openQuestion = task.humanQuestion && !task.humanQuestion.resolvedAt ? task.humanQuestion : null;
-    const unmetDeps = task.dependsOn.filter((depId) => {
-      const dep = board.tasks.find((t) => t.id === depId);
-      return !dep || dep.column !== 'done';
-    });
+    const unmetDeps = areTaskDependenciesMet(task, board.tasks).missingIds;
     const isBlockedByDep = unmetDeps.length > 0;
 
     return (
@@ -238,7 +238,7 @@ export const KanbanBoard: React.FC = () => {
               </button>
             </>
           )}
-          {task.column === 'review' && (
+          {task.column === 'review' && !task.worktreeBranch && (
             <button
               type="button"
               className="bw-btn"
@@ -278,9 +278,101 @@ export const KanbanBoard: React.FC = () => {
   };
 
   const needsGitSetup = Boolean(workspaceInfo && (!workspaceInfo.isGitRepo || !workspaceInfo.hasHeadCommit));
+  const activeSprints = Array.from(
+    board.tasks.reduce((acc, t) => {
+      if (t.sprintId) {
+        const list = acc.get(t.sprintId) ?? [];
+        list.push(t);
+        acc.set(t.sprintId, list);
+      }
+      return acc;
+    }, new Map<string, BoardTask[]>()),
+  );
 
   return (
     <section className="bw-panel" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10, minHeight: 210 }}>
+      {activeSprints.map(([sprintId, tasks]) => {
+        const anyRunning = tasks.some((t) => runningTaskIds.includes(t.id) || t.column === 'in_progress');
+        const allSettled = tasks.every((t) => t.column === 'review' || t.column === 'done');
+        const hasPendingMerge = tasks.some((t) => t.column !== 'done');
+        if (!hasPendingMerge) return null;
+        const preview = sprintDiffs[sprintId];
+        return (
+          <div
+            key={sprintId}
+            style={{
+              padding: 10,
+              borderRadius: 5,
+              border: '1px solid var(--bw-border-strong)',
+              background: '#0D1017',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+              <div style={{ fontSize: 12 }}>
+                <strong>Sprint Review · {sprintId}</strong>{' '}
+                <span style={{ color: 'var(--bw-text-muted)', fontFamily: 'var(--bw-font-mono)', fontSize: 11 }}>
+                  (bw/sprint/{sprintId} · {tasks.filter((t) => t.column === 'review' || t.column === 'done').length}/{tasks.length} tasks ready)
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="bw-btn"
+                  style={{ padding: '3px 9px', fontSize: 11 }}
+                  onClick={() => {
+                    void getSprintDiff(sprintId).then((diff) => {
+                      if (diff) setSprintDiffs((prev) => ({ ...prev, [sprintId]: diff }));
+                    });
+                  }}
+                >
+                  {preview ? 'Refresh Sprint Diff' : 'Preview Sprint Diff'}
+                </button>
+                <button
+                  type="button"
+                  className="bw-btn bw-btn-primary"
+                  disabled={anyRunning || !allSettled}
+                  title={anyRunning ? 'Wait for running tasks to finish' : 'Merge stacked sprint branch into base'}
+                  style={{ padding: '3px 10px', fontSize: 11 }}
+                  onClick={() => void mergeSprint(sprintId, workspaceInfo?.defaultBranch ?? undefined)}
+                >
+                  Merge Sprint → {workspaceInfo?.defaultBranch ?? 'main'}
+                </button>
+                <button
+                  type="button"
+                  className="bw-btn"
+                  disabled={anyRunning}
+                  style={{ padding: '3px 9px', fontSize: 11, borderColor: 'rgba(239,68,68,0.45)', color: '#FCA5A5' }}
+                  onClick={() => void discardSprint(sprintId)}
+                >
+                  Discard Sprint
+                </button>
+              </div>
+            </div>
+            {preview && (
+              <pre
+                style={{
+                  margin: 0,
+                  padding: 8,
+                  borderRadius: 4,
+                  background: '#070709',
+                  border: '1px solid var(--bw-border)',
+                  fontFamily: 'var(--bw-font-mono)',
+                  fontSize: 10.5,
+                  maxHeight: 180,
+                  overflowY: 'auto',
+                  whiteSpace: 'pre-wrap',
+                }}
+              >
+                {preview.statusShort ? `${preview.statusShort}\n\n` : ''}
+                {preview.diffText || 'No delta yet on sprint branch.'}
+              </pre>
+            )}
+          </div>
+        );
+      })}
       {boardError && (
         <div
           style={{
@@ -336,7 +428,7 @@ export const KanbanBoard: React.FC = () => {
         </button>
       </form>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, minmax(0, 1fr))', gap: 8, overflowX: 'auto' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, minmax(205px, 1fr))', gap: 8, overflowX: 'auto' }}>
         {COLUMNS.map((col) => {
           const colTasks = board.tasks.filter((t) => t.column === col.id);
           return (

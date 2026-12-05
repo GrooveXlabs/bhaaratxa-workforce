@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,6 +14,7 @@ import { initializeGitRepository, probeGitWorkspace } from './bus/worktreeManage
 import { resolveProviderApiKeyFromEnv } from './runtime/native/nativeApiRunner';
 import { UnifiedAgentRuntime } from './runtime/unifiedRuntime';
 import type { KeyVault } from './security/keyVault';
+import { OsConfigStore } from './security/osConfig';
 
 const PREFS_FILENAME = 'bhaaratxa-workspace.prefs.json';
 
@@ -104,6 +103,7 @@ export function resolveInitialWorkspace(options: {
 export interface WorkspaceControllerOptions {
   userDataDir: string;
   keyVault?: KeyVault;
+  osConfig?: OsConfigStore;
   verifyLicenseOptions?: VerifyLicenseOptions;
   committerOptions?: GitCommitterOptions;
   prewarmPty?: boolean;
@@ -121,6 +121,7 @@ export interface WorkspaceControllerOptions {
 export class WorkspaceController {
   private readonly userDataDir: string;
   private readonly keyVault?: KeyVault;
+  readonly osConfig: OsConfigStore;
   private readonly verifyLicenseOptions?: VerifyLicenseOptions;
   private readonly committerOptions?: GitCommitterOptions;
   private readonly prewarmPty: boolean;
@@ -137,6 +138,7 @@ export class WorkspaceController {
   constructor(options: WorkspaceControllerOptions) {
     this.userDataDir = path.resolve(options.userDataDir);
     this.keyVault = options.keyVault;
+    this.osConfig = options.osConfig ?? new OsConfigStore();
     this.verifyLicenseOptions = options.verifyLicenseOptions;
     this.committerOptions = options.committerOptions;
     this.prewarmPty = options.prewarmPty ?? true;
@@ -220,6 +222,9 @@ export class WorkspaceController {
       const runtime = new UnifiedAgentRuntime({
         bus,
         keyVault: this.keyVault,
+        osConfig: this.osConfig,
+        requireExecutionConsent: true,
+        requireRepoTrustForSafeTests: true,
         resolveApiKey: (providerId) => resolveProviderApiKeyFromEnv(providerId),
         verifyLicenseOptions: this.verifyLicenseOptions,
         probeTerminal: this.probeTerminalCb,

@@ -1,38 +1,68 @@
 <!--
-Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
-Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
+Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
+Licensed under the Apache License, Version 2.0 (see LICENSE).
 -->
 
 # Bhaaratxa Workforce
 
-> Proprietary Desktop & Web AI Engineering Studio — Autonomous multi-agent orchestration inside isolated Git worktrees, with zero token markup and local credential custody.
+> Open-Core Autonomous Multi-Agent Engineering Studio & Terminal CLI (`bw`) - orchestrating AI engineers inside isolated Git worktrees with zero token markup, OS-gated execution consent, and local credential custody.
 
-Bhaaratxa Workforce coordinates autonomous AI software engineers (**Arjun**, **Priya**, **Kabir**, **Ananya**, **Vikram**) inside isolated per-task Git branches (`bw/<agent>/<task>`), backed by a deterministic filesystem/Git coordination bus (`.bhaaratxa/`), tri-engine runtime support, human-in-the-loop shell approvals, OTLP span telemetry, and a procedural PixiJS v8 virtual studio.
+Bhaaratxa Workforce coordinates autonomous AI software engineers (**Arjun**, **Priya**, **Kabir**, **Ananya**, **Vikram**) inside isolated per-task Git branches (`bw/<agent>/<task>`) stacked onto clean sprint branches (`bw/sprint/<sprintId>`), backed by a deterministic filesystem/Git coordination bus (`.bhaaratxa/`), tri-engine runtime support, human-in-the-loop approvals, OTLP span telemetry, and a procedural PixiJS v8 virtual studio.
+
+---
+
+## 60-Second Quickstart (Desktop + Portable CLI)
+
+Install dependencies (or unpack the Windows release ZIP containing `bw.cmd` + `out/cli/`), configure a BYOK provider key, and run an autonomous sprint in an isolated Git repository:
+
+```powershell
+# 1. Configure your AiRouter key (default model: deepseek/deepseek-v4-flash-0731)
+$env:AIROUTER_API_KEY = "sk-ar-..."
+
+# 2. Initialize workspace bus inside any clean Git repository
+node out/cli/index.js init --repo .
+# Or with portable Windows shim on PATH:
+bw init --repo .
+
+# 3. Record one-time OS execution consent (~/.bhaaratxa/config.json)
+bw consent accept
+
+# 4. Launch an autonomous Lead-planned sprint inside bw/sprint/<id>
+bw sprint "Add healthcheck endpoint with unit tests" --repo . --yes
+
+# 5. Inspect stacked sprint diff and fast-forward / merge onto main
+bw diff <sprintId> --repo .
+bw merge <sprintId> --repo .
+```
+
+In the Desktop app, open **API Keys & Settings** in the bottom-left rail to store encrypted keys, test provider connectivity (`/models`), accept execution consent, trust per-repo test scripts, and launch multi-agent sprints from the command bar.
 
 ---
 
 ## Key Architecture Capabilities
 
 - **Tri-Engine Execution Core (`src/main/runtime/`):**
-  - **Mode A (`NativeApiRunner`):** Direct HTTPS BYOK tool-calling against Gemini, OpenAI, Anthropic, Groq, OpenRouter, and local Ollama (`127.0.0.1:11434`).
+  - **Mode A (`NativeApiRunner`):** Direct HTTPS BYOK tool-calling against AiRouter (`deepseek/deepseek-v4-flash-0731`), Gemini, OpenAI, Anthropic, Groq, OpenRouter, and local Ollama (`127.0.0.1:11434`), bounded by synchronous `SprintBudgetLedger` reservation (`$5.00` default cap) and 90 s stream idle timeouts.
   - **Mode B (`OpenCodePtyRunner`):** Windows-hardened ConPTY integration for `$0` OpenCode CLI sessions, 256 KB ring buffers, serialized 5-stage `PtySubmitter`, and loopback `127.0.0.1:4920` SSE hook tracking.
-  - **AGY CLI (`AgyRunner`):** Local authenticated Antigravity CLI execution (`agy -p --output-format stream-json --mode accept-edits`) inside bound task worktrees.
+  - **AGY CLI (`AgyRunner`):** Optional local Antigravity CLI adapter inside bound task worktrees.
+- **Standalone & Portable CLI (`src/cli/`, `bw` / `scripts/bw.cmd`):**
+  - Full terminal workflow: `bw init`, `bw consent`, `bw status`, `bw hire`, `bw sprint`, `bw chat`, `bw answer`, `bw task add`, `bw run`, `bw diff`, `bw merge`, `bw discard`, and `bw ask`, with structured `CliErrorEnvelope` remediation codes (`--json`).
 - **Filesystem & Git Bus Enclave (`src/main/bus/` & `src/main/security/`):**
-  - 4-stage lexical + canonical symlink containment (`fsContainment.ts`), atomic Git-backed crash recovery (`atomicFs.ts`, `gitCommitter.ts`), safe worktree creation/merge/discard (`worktreeManager.ts`), and 4-tier hysteresis loop protection (`circuitBreaker.ts`).
+  - Cross-process locked OS safety store (`~/.bhaaratxa/config.json`), 4-stage lexical + canonical symlink containment (`fsContainment.ts`), `.git`/`.env*` mutation blocks, `dev+ino` check-to-unlink protection, isolated `destructive_write` approval gates, `shell: false` direct execution, stacked `bw/sprint/<id>` branches, and 4-tier hysteresis loop protection (`circuitBreaker.ts`).
 - **Write-Only Encrypted KeyVault & Zero-Trust Shell (`src/main/index.ts`, `src/main/security/keyVault.ts`):**
-  - Electron `safeStorage` (Windows DPAPI) encrypted credential storage with zero plaintext key exposure across IPC/preload; `contextIsolation: true`, `sandbox: true`, strict CSP (`script-src 'self'`).
-- **Procedural 2D Studio & Web Launch Companion (`src/renderer/`, `apps/web-launch/`):**
+  - Electron `safeStorage` (Windows DPAPI) encrypted credential storage with zero plaintext key exposure across IPC/preload; `contextIsolation: true`, `sandbox: true`, strict CSP (`script-src 'self'`), and opt-in prerelease updates (`allowPrerelease: false` default).
+- **Procedural 2D Studio (`src/renderer/`):**
   - Offscreen Canvas2D procedural assets uploaded into PixiJS v8 across 3 visual themes and 5 studio zones, sharing domain contracts cleanly via `src/shared/`.
 
 ---
 
 ## Documentation
 
-- [ARCHITECTURE_MAP.md](ARCHITECTURE_MAP.md) — Subsystems, trust boundaries, and architectural rationale.
-- [TECHNICAL_SOP.md](TECHNICAL_SOP.md) — Toolchain baseline, validation gates, and incident recovery runbook.
-- [SECURITY.md](SECURITY.md) — Vulnerability disclosure policy and security architecture controls.
-- [docs/BHAARATXA_ARCHITECTURE.md](docs/BHAARATXA_ARCHITECTURE.md) — Full systems specification.
-- [docs/REA_EVIDENCE_SPEC.md](docs/REA_EVIDENCE_SPEC.md) — Behavioral baseline & coverage specification.
+- [ARCHITECTURE_MAP.md](ARCHITECTURE_MAP.md) - Subsystems, trust boundaries, and architectural rationale.
+- [TECHNICAL_SOP.md](TECHNICAL_SOP.md) - Toolchain baseline, validation gates, and incident recovery runbook.
+- [SECURITY.md](SECURITY.md) - Vulnerability disclosure policy and security architecture controls.
+- [docs/ERRORS.md](docs/ERRORS.md) - Structured CLI and runtime error code catalog (`BW_*`).
+- [TODOS.md](TODOS.md) - Deferred post-v0.3.0 roadmap (signing, `@bhaaratxa/cli` split, OS sandbox).
 
 ---
 
@@ -44,7 +74,7 @@ Bhaaratxa Workforce coordinates autonomous AI software engineers (**Arjun**, **P
 # 1. Install dependencies
 npm ci
 
-# 2. Strict TypeScript type-checking (Main, Renderer DOM, apps/web-launch)
+# 2. Strict TypeScript type-checking (Main, CLI, Renderer DOM)
 npm run typecheck
 
 # 3. Run unit & integration test suite (Vitest)
@@ -53,11 +83,10 @@ npm test
 # 4. Run zero-API-key deterministic 12-step sprint demo
 npm run demo
 
-# 5. Build Electron Main + Sandboxed Preload + Renderer & Web Launch bundle
+# 5. Build Electron Main + Sandboxed Preload + Renderer & CLI bundles
 npm run build
-npm --prefix apps/web-launch run build
 
-# 6. Proprietary manifest & leak audit (CI mode)
+# 6. Open-Core manifest & secret leak audit
 npm run audit:ci
 
 # 7. Package Windows x64 NSIS installer into release/
@@ -70,14 +99,23 @@ npm run dist:win
 
 ### Windows Installer Releases & Authenticode Signing
 
-Tagging a semantic version on `main` triggers [release.yml](.github/workflows/release.yml) to verify all gates, package the Windows x64 NSIS installer, generate `SHA256SUMS.txt` and CycloneDX `sbom.cdx.json`, and publish the GitHub Release:
+Tagging a semantic version on `main` triggers [release.yml](.github/workflows/release.yml) to verify all gates, package the Windows x64 NSIS installer, generate `SHA256SUMS.txt` and CycloneDX `sbom.cdx.json`, and publish the GitHub Release (marked `prerelease: true` whenever unsigned):
 
 ```powershell
-git tag -a v0.2.0 -m "Release v0.2.0"
-git push origin v0.2.0
+git tag -a v0.3.0 -m "Release v0.3.0"
+git push origin main v0.3.0
 ```
 
-Configure `WIN_CSC_LINK` + `WIN_CSC_KEY_PASSWORD` (base64 `.pfx`) or Azure Trusted Signing secrets (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`) in **Repository Settings -> Secrets and variables -> Actions** for SmartScreen-verified signed builds.
+Configure `WIN_CSC_LINK` + `WIN_CSC_KEY_PASSWORD` (base64 `.pfx`) or Azure Trusted Signing secrets (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`) in **Repository Settings -> Secrets and variables -> Actions** for SmartScreen-verified signed stable builds before linking `bhaaratxa.com` public CTA traffic.
+
+#### Verify Release Downloads & Terminal `bw` Registration
+
+```powershell
+# Verify installer integrity against published SHA256SUMS.txt
+Get-FileHash -Algorithm SHA256 .\Bhaaratxa-Workforce-Setup-0.3.0.exe
+```
+
+Packaged Windows builds include `resources/cli/index.js` and `resources/bin/bw.cmd` (using `ELECTRON_RUN_AS_NODE=1` so no external Node.js installation is required). In Desktop **API Keys & Settings -> Runtime & Safety**, click **Add bw to User PATH** to register `bw` cleanly via Windows `.NET` User PATH APIs without NSIS string-length truncation. Unsigned preview updates require enabling **Include Opt-In Pre-release Channels** in **Diagnostics & Updates**.
 
 ### Offline License Minting (`scripts/mint-license.ts`)
 
@@ -94,5 +132,5 @@ npx tsx --tsconfig tsconfig.node.json scripts/mint-license.ts `
 
 ## License & Ownership
 
-`UNLICENSED` — **Copyright © 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.**  
-Proprietary & Confidential. Unauthorised copying, distribution, modification, or reverse engineering is strictly prohibited.
+Open-Core licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)). The Apache-2.0 core imposes zero artificial cap on local concurrent agents.  
+Copyright © 2026 Bhaaratxa Technologies Private Limited. Commercial Pro and Agency Ed25519 license envelopes strictly unlock commercial capabilities (`otlpTelemetryExport`, `customRolePacks`, `commercialSupportSla`) under separate commercial terms.

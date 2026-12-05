@@ -1,13 +1,12 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { safeResolve } from '../security/fsContainment';
+import { withFileLock } from './fileLock';
 
 export interface WorktreeProvisionResult {
   worktreePath: string;
@@ -31,6 +30,64 @@ export interface WorktreeMergeResult {
   conflict: boolean;
   removed: boolean;
   reason?: string;
+}
+
+export interface SprintMergeResult {
+  merged: boolean;
+  sprintBranch: string;
+  sprintWorktreePath: string;
+  subtaskBranch: string;
+  autoCommitted: boolean;
+  conflict: boolean;
+  conflictFiles: string[];
+  reason?: string;
+}
+
+export type ParsedWorktreeBranch =
+  | { kind: 'sprint'; sprintId: string }
+  | { kind: 'task'; taskId: string; roleSlug?: string }
+  | { kind: 'agent_task'; agentId: string; taskId: string };
+
+const SPRINT_BRANCH_RE = /^bw\/sprint\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})$/;
+const EXPLICIT_TASK_BRANCH_RE = /^bw\/task\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})$/;
+const AGENT_TASK_BRANCH_RE = /^bw\/([^/]+)\/([^/]+)$/;
+const SLUG_TASK_BRANCH_RE = /^bw\/(BW-\d+|[a-zA-Z0-9._-]+)-([a-zA-Z0-9._-]+)$/;
+
+export function buildSprintBranchName(sprintId: string): string {
+  assertSafeSlug(sprintId, 'sprintId');
+  return `bw/sprint/${sprintId}`;
+}
+
+export function buildSprintWorktreeRelativePath(sprintId: string): string {
+  assertSafeSlug(sprintId, 'sprintId');
+  return path.posix.join(WORKTREE_ROOT_DIR, `sprint-${sprintId}`);
+}
+
+/**
+ * Single source of truth for parsing Bhaaratxa worktree branches. Matches `bw/sprint/<id>`
+ * BEFORE agent-task patterns so sprint integration branches never misparse as `agentId = 'sprint'`.
+ */
+export function parseWorktreeBranch(branchName?: string): ParsedWorktreeBranch | null {
+  if (!branchName) {
+    return null;
+  }
+  const sprintMatch = SPRINT_BRANCH_RE.exec(branchName);
+  if (sprintMatch) {
+    return { kind: 'sprint', sprintId: sprintMatch[1]! };
+  }
+  const explicitTaskMatch = EXPLICIT_TASK_BRANCH_RE.exec(branchName);
+  if (explicitTaskMatch) {
+    return { kind: 'task', taskId: explicitTaskMatch[1]!, roleSlug: explicitTaskMatch[2] };
+  }
+  const agentMatch = AGENT_TASK_BRANCH_RE.exec(branchName);
+  if (agentMatch) {
+    return { kind: 'agent_task', agentId: agentMatch[1]!, taskId: agentMatch[2]! };
+  }
+  const slugMatch = SLUG_TASK_BRANCH_RE.exec(branchName);
+  if (slugMatch) {
+    return { kind: 'task', taskId: slugMatch[1]!, roleSlug: slugMatch[2] };
+  }
+  return null;
 }
 
 const SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -73,16 +130,24 @@ function assertSafeSlug(value: string, label: string): void {
 }
 
 /**
- * Idempotently registers `.bhaaratxa/` and `.bhaaratxa-worktrees/` in `.git/info/exclude`
- * of `projectRoot` so developer `.gitignore` files remain untouched.
+ * Idempotently registers `.bhaaratxa/` and `.bhaaratxa-worktrees/` in the repository's
+ * common `.git/info/exclude` file so submodules/worktrees (where `.git` is a file) work cleanly.
  */
 export async function registerGitInfoExclude(projectRoot: string): Promise<boolean> {
-  const gitDir = path.join(projectRoot, '.git');
-  if (!fs.existsSync(gitDir)) {
-    return false;
+  const commonRes = await runGit(projectRoot, ['rev-parse', '--git-common-dir']);
+  let gitCommonDir: string;
+  if (commonRes.ok && commonRes.stdout.trim().length > 0) {
+    const rawCommon = commonRes.stdout.trim();
+    gitCommonDir = path.isAbsolute(rawCommon) ? rawCommon : path.resolve(projectRoot, rawCommon);
+  } else {
+    const dotGit = path.join(projectRoot, '.git');
+    if (!fs.existsSync(dotGit) || !fs.statSync(dotGit).isDirectory()) {
+      return false;
+    }
+    gitCommonDir = dotGit;
   }
 
-  const infoDir = path.join(gitDir, 'info');
+  const infoDir = path.join(gitCommonDir, 'info');
   await fs.promises.mkdir(infoDir, { recursive: true });
   const excludeFile = path.join(infoDir, 'exclude');
 
@@ -120,6 +185,18 @@ export interface GitWorkspaceProbe {
 }
 
 const MAX_WORKTREE_DIFF_BYTES = 32 * 1024;
+
+function truncateUtf8(input: string, maxBytes: number): { text: string; truncated: boolean } {
+  const bytes = Buffer.from(input, 'utf8');
+  if (bytes.length <= maxBytes) {
+    return { text: input, truncated: false };
+  }
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return { text: bytes.subarray(0, end).toString('utf8'), truncated: true };
+}
 
 /** Inspects whether `projectRoot` is a Git repository with at least one commit and returns its active branch. */
 export async function probeGitWorkspace(projectRoot: string): Promise<GitWorkspaceProbe> {
@@ -295,9 +372,32 @@ export async function initializeGitRepository(projectRoot: string): Promise<GitW
  */
 export class WorktreeManager {
   private readonly projectRoot: string;
+  private repoLockPath: string | null = null;
 
   constructor(projectRoot: string) {
     this.projectRoot = path.resolve(projectRoot);
+  }
+
+  /**
+   * Serializes Git worktree mutations across Desktop, CLI and tests. The lock lives
+   * in the repository's common Git dir, so linked worktrees share one lock.
+   */
+  async withRepoLock<T>(fn: () => Promise<T>): Promise<T> {
+    const lockPath = await this.resolveRepoLockPath();
+    return withFileLock(lockPath, fn, { timeoutMs: 30_000 });
+  }
+
+  private async resolveRepoLockPath(): Promise<string> {
+    if (this.repoLockPath !== null) {
+      return this.repoLockPath;
+    }
+    const res = await runGit(this.projectRoot, ['rev-parse', '--git-common-dir']);
+    const commonDir = res.ok && res.stdout.trim().length > 0
+      ? res.stdout.trim()
+      : path.join(this.projectRoot, '.bhaaratxa-worktrees');
+    const absolute = path.isAbsolute(commonDir) ? commonDir : path.resolve(this.projectRoot, commonDir);
+    this.repoLockPath = path.join(absolute, 'bhaaratxa-worktree.lock');
+    return this.repoLockPath;
   }
 
   buildWorktreeRelativePath(agentId: string, taskId: string): string {
@@ -312,12 +412,22 @@ export class WorktreeManager {
     return `bw/${agentId}/${taskId}`;
   }
 
+  /** Returns true when `branchName` exists as a local git ref under `refs/heads/`. */
+  async branchExists(branchName: string): Promise<boolean> {
+    if (!branchName || !/^[a-zA-Z0-9._/-]+$/.test(branchName)) {
+      return false;
+    }
+    const res = await runGit(this.projectRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`]);
+    return res.ok;
+  }
+
   async ensureWorktree(
     agentId: string,
     taskId: string,
     baseBranch = 'HEAD',
     options: { linkSharedDependencies?: boolean } = {},
   ): Promise<WorktreeProvisionResult> {
+    return this.withRepoLock(async () => {
     assertSafeSlug(agentId, 'agentId');
     assertSafeSlug(taskId, 'taskId');
     if (baseBranch !== 'HEAD' && !/^[a-zA-Z0-9._/-]+$/.test(baseBranch)) {
@@ -330,6 +440,7 @@ export class WorktreeManager {
     const branchName = this.buildBranchName(agentId, taskId);
 
     if (!fs.existsSync(worktreePath)) {
+      await runGit(this.projectRoot, ['worktree', 'prune']);
       const branchExists = await runGit(this.projectRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`]);
       const addArgs = branchExists.ok
         ? ['worktree', 'add', worktreePath, branchName]
@@ -346,6 +457,7 @@ export class WorktreeManager {
       : false;
 
     return { worktreePath, branchName, linkedNodeModules };
+    });
   }
 
   /**
@@ -358,6 +470,7 @@ export class WorktreeManager {
     taskId: string,
     baseBranch = 'main',
   ): Promise<WorktreeFinalizeResult> {
+    return this.withRepoLock(async () => {
     assertSafeSlug(agentId, 'agentId');
     assertSafeSlug(taskId, 'taskId');
 
@@ -431,6 +544,7 @@ export class WorktreeManager {
     }
 
     return { removed: true, worktreeRetained: false, worktreePath, branchName };
+    });
   }
 
   /** Reads bounded `git status --short` and `git diff` for inspection inside the UI drawer. */
@@ -450,9 +564,15 @@ export class WorktreeManager {
 
     const statusRes = await runGit(worktreePath, ['status', '--short']);
     const diffRes = await runGit(worktreePath, ['diff', 'HEAD']);
-    const rawDiff = diffRes.ok ? diffRes.stdout : diffRes.stderr;
-    const truncated = Buffer.byteLength(rawDiff, 'utf8') > MAX_WORKTREE_DIFF_BYTES;
-    const diffText = truncated ? Buffer.from(rawDiff, 'utf8').subarray(0, MAX_WORKTREE_DIFF_BYTES).toString('utf8') : rawDiff;
+    const untrackedRes = await runGit(worktreePath, ['ls-files', '--others', '--exclude-standard']);
+    const untrackedList = untrackedRes.ok
+      ? untrackedRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+      : [];
+    const untrackedSection = untrackedList.length > 0
+      ? `\n\n# Untracked files (${untrackedList.length}):\n${untrackedList.map((f) => `#   ?? ${f}`).join('\n')}\n`
+      : '';
+    const rawDiff = (diffRes.ok ? diffRes.stdout : diffRes.stderr) + untrackedSection;
+    const { text: diffText, truncated } = truncateUtf8(rawDiff, MAX_WORKTREE_DIFF_BYTES);
 
     return {
       exists: true,
@@ -473,6 +593,7 @@ export class WorktreeManager {
     taskId: string,
     targetBranch?: string,
   ): Promise<WorktreeMergeResult> {
+    return this.withRepoLock(async () => {
     assertSafeSlug(agentId, 'agentId');
     assertSafeSlug(taskId, 'taskId');
 
@@ -673,10 +794,12 @@ export class WorktreeManager {
         reason: err instanceof Error ? err.message : String(err),
       };
     }
+    });
   }
 
   /** Forcefully discards an isolated task worktree and deletes its branch without touching base HEAD. */
   async discardWorktree(agentId: string, taskId: string): Promise<WorktreeFinalizeResult> {
+    return this.withRepoLock(async () => {
     assertSafeSlug(agentId, 'agentId');
     assertSafeSlug(taskId, 'taskId');
 
@@ -700,6 +823,342 @@ export class WorktreeManager {
       worktreePath,
       branchName,
     };
+    });
+  }
+
+  /**
+   * Auto-commits settled edits on a subtask worktree and merges `--no-ff` into the shared
+   * `bw/sprint/<sprintId>` integration worktree so dependent tasks build atop combined edits.
+   */
+  async mergeSubtaskIntoSprint(
+    agentId: string,
+    taskId: string,
+    sprintId: string,
+    baseBranch = 'HEAD',
+  ): Promise<SprintMergeResult> {
+    return this.withRepoLock(async () => {
+      assertSafeSlug(agentId, 'agentId');
+      assertSafeSlug(taskId, 'taskId');
+      assertSafeSlug(sprintId, 'sprintId');
+
+      const subtaskRel = this.buildWorktreeRelativePath(agentId, taskId);
+      const subtaskWorktreePath = safeResolve(this.projectRoot, subtaskRel);
+      const subtaskBranch = this.buildBranchName(agentId, taskId);
+      const sprintBranch = buildSprintBranchName(sprintId);
+      const sprintRel = buildSprintWorktreeRelativePath(sprintId);
+      const sprintWorktreePath = safeResolve(this.projectRoot, sprintRel);
+
+      const probe = await probeGitWorkspace(this.projectRoot);
+      const resolvedBase =
+        baseBranch !== 'HEAD'
+          ? baseBranch
+          : probe.defaultBranch && probe.defaultBranch !== 'HEAD'
+            ? probe.defaultBranch
+            : 'HEAD';
+
+      let autoCommitted = false;
+      const subtaskExists = fs.existsSync(subtaskWorktreePath);
+      if (subtaskExists) {
+        const hadSubLink = await this.unlinkManagedNodeModules(subtaskWorktreePath);
+        try {
+          const wtStatus = await runGit(subtaskWorktreePath, ['status', '--porcelain']);
+          if (wtStatus.ok && wtStatus.stdout.trim().length > 0) {
+            const addRes = await runGit(subtaskWorktreePath, ['add', '-A']);
+            if (!addRes.ok) {
+              throw new Error(`git add failed in subtask worktree: ${addRes.stderr.trim()}`);
+            }
+            const commitRes = await runGit(subtaskWorktreePath, [
+              '-c',
+              'user.name=Bhaaratxa Workforce',
+              '-c',
+              'user.email=agent@bhaaratxa.local',
+              'commit',
+              '-m',
+              `chore(${taskId}): settle subtask edits`,
+            ]);
+            if (!commitRes.ok) {
+              throw new Error(`git commit failed in subtask worktree: ${(commitRes.stderr || commitRes.stdout).trim()}`);
+            }
+            autoCommitted = true;
+          }
+        } finally {
+          if (hadSubLink) {
+            await this.linkSharedNodeModules(subtaskWorktreePath).catch(() => undefined);
+          }
+        }
+      }
+
+      if (!fs.existsSync(sprintWorktreePath)) {
+        await runGit(this.projectRoot, ['worktree', 'prune']);
+        const sprintBranchExists = await runGit(this.projectRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${sprintBranch}`]);
+        const addArgs = sprintBranchExists.ok
+          ? ['worktree', 'add', sprintWorktreePath, sprintBranch]
+          : ['worktree', 'add', '-b', sprintBranch, sprintWorktreePath, resolvedBase];
+        const addSprintRes = await runGit(this.projectRoot, addArgs);
+        if (!addSprintRes.ok) {
+          throw new Error(`Failed creating sprint integration worktree: ${addSprintRes.stderr.trim()}`);
+        }
+      }
+
+      const aheadRes = await runGit(sprintWorktreePath, ['rev-list', '--count', `${sprintBranch}..${subtaskBranch}`]);
+      const aheadCount = aheadRes.ok ? Number.parseInt(aheadRes.stdout.trim(), 10) : 1;
+      if (aheadRes.ok && Number.isFinite(aheadCount) && aheadCount === 0) {
+        return {
+          merged: true,
+          sprintBranch,
+          sprintWorktreePath,
+          subtaskBranch,
+          autoCommitted,
+          conflict: false,
+          conflictFiles: [],
+          reason: 'Subtask has no additional commits beyond sprint branch.',
+        };
+      }
+
+      const hadSprintLink = await this.unlinkManagedNodeModules(sprintWorktreePath);
+      try {
+        const mergeRes = await runGit(sprintWorktreePath, [
+          'merge',
+          '--no-ff',
+          '-m',
+          `Merge ${subtaskBranch} (${taskId}) into ${sprintBranch}`,
+          subtaskBranch,
+        ]);
+        if (!mergeRes.ok) {
+          const conflictsRes = await runGit(sprintWorktreePath, ['diff', '--name-only', '--diff-filter=U']);
+          const conflictFiles = conflictsRes.ok
+            ? conflictsRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+            : [];
+          await runGit(sprintWorktreePath, ['merge', '--abort']);
+          return {
+            merged: false,
+            sprintBranch,
+            sprintWorktreePath,
+            subtaskBranch,
+            autoCommitted,
+            conflict: conflictFiles.length > 0 || /conflict|automatic merge failed|unmerged/i.test(`${mergeRes.stdout}\n${mergeRes.stderr}`),
+            conflictFiles,
+            reason: (mergeRes.stderr || mergeRes.stdout).trim() || 'Merge conflict integrating subtask into sprint branch.',
+          };
+        }
+
+        return {
+          merged: true,
+          sprintBranch,
+          sprintWorktreePath,
+          subtaskBranch,
+          autoCommitted,
+          conflict: false,
+          conflictFiles: [],
+        };
+      } finally {
+        if (hadSprintLink) {
+          await this.linkSharedNodeModules(sprintWorktreePath).catch(() => undefined);
+        }
+      }
+    });
+  }
+
+  /** Reads combined diff of `bw/sprint/<sprintId>` relative to the repository base branch. */
+  async readSprintDiff(
+    sprintId: string,
+    baseBranch?: string,
+  ): Promise<{ exists: boolean; branchName: string; worktreePath: string; statusShort: string; diffText: string; truncated: boolean }> {
+    assertSafeSlug(sprintId, 'sprintId');
+    const branchName = buildSprintBranchName(sprintId);
+    const worktreePath = safeResolve(this.projectRoot, buildSprintWorktreeRelativePath(sprintId));
+    const probe = await probeGitWorkspace(this.projectRoot);
+    const resolvedBase = baseBranch || probe.defaultBranch || 'HEAD';
+
+    if (!fs.existsSync(worktreePath)) {
+      const refCheck = await runGit(this.projectRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`]);
+      if (!refCheck.ok) {
+        return { exists: false, branchName, worktreePath, statusShort: '', diffText: '', truncated: false };
+      }
+      const diffRes = await runGit(this.projectRoot, ['diff', `${resolvedBase}...${branchName}`]);
+      const statRes = await runGit(this.projectRoot, ['diff', '--stat', `${resolvedBase}...${branchName}`]);
+      const { text: diffText, truncated } = truncateUtf8(diffRes.ok ? diffRes.stdout : diffRes.stderr, MAX_WORKTREE_DIFF_BYTES);
+      return {
+        exists: true,
+        branchName,
+        worktreePath,
+        statusShort: statRes.ok ? statRes.stdout.trim() : '',
+        diffText,
+        truncated,
+      };
+    }
+
+    const statusRes = await runGit(worktreePath, ['status', '--short']);
+    const statRes = await runGit(this.projectRoot, ['diff', '--stat', `${resolvedBase}...${branchName}`]);
+    const diffRes = await runGit(this.projectRoot, ['diff', `${resolvedBase}...${branchName}`]);
+    const rawDiff = diffRes.ok ? diffRes.stdout : diffRes.stderr;
+    const { text: diffText, truncated } = truncateUtf8(rawDiff, MAX_WORKTREE_DIFF_BYTES);
+    return {
+      exists: true,
+      branchName,
+      worktreePath,
+      statusShort: [statRes.ok ? statRes.stdout.trim() : '', statusRes.ok ? statusRes.stdout.trim() : '']
+        .filter(Boolean)
+        .join('\n'),
+      diffText,
+      truncated,
+    };
+  }
+
+  /** Merges `bw/sprint/<sprintId>` into `targetBranch` under repo lock and cleans up sprint integration worktree. */
+  async mergeSprintToBase(sprintId: string, targetBranch?: string): Promise<WorktreeMergeResult> {
+    return this.withRepoLock(async () => {
+      assertSafeSlug(sprintId, 'sprintId');
+      const probe = await probeGitWorkspace(this.projectRoot);
+      const resolvedTarget =
+        targetBranch && targetBranch !== 'HEAD'
+          ? targetBranch
+          : probe.defaultBranch && probe.defaultBranch !== 'HEAD'
+            ? probe.defaultBranch
+            : 'HEAD';
+
+      const branchName = buildSprintBranchName(sprintId);
+      const worktreePath = safeResolve(this.projectRoot, buildSprintWorktreeRelativePath(sprintId));
+
+      if (!probe.isGitRepo || !probe.hasHeadCommit) {
+        return {
+          merged: false,
+          targetBranch: resolvedTarget,
+          branchName,
+          autoCommitted: false,
+          conflict: false,
+          removed: false,
+          reason: 'Workspace is not an initialized Git repository with commits.',
+        };
+      }
+
+      const worktreeExists = fs.existsSync(worktreePath);
+      const branchRefRes = await runGit(this.projectRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`]);
+      if (!worktreeExists && !branchRefRes.ok) {
+        return {
+          merged: false,
+          targetBranch: resolvedTarget,
+          branchName,
+          autoCommitted: false,
+          conflict: false,
+          removed: false,
+          reason: `Sprint branch "${branchName}" does not exist.`,
+        };
+      }
+
+      const mergeHeadCheck = await runGit(this.projectRoot, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']);
+      if (mergeHeadCheck.ok) {
+        return {
+          merged: false,
+          targetBranch: resolvedTarget,
+          branchName,
+          autoCommitted: false,
+          conflict: true,
+          removed: false,
+          reason: 'Base repository has an unfinished merge (MERGE_HEAD). Resolve or abort it before merging.',
+        };
+      }
+
+      const mainTrackedDirty = await runGit(this.projectRoot, ['status', '--porcelain', '--untracked-files=no']);
+      if (mainTrackedDirty.ok && mainTrackedDirty.stdout.trim().length > 0) {
+        return {
+          merged: false,
+          targetBranch: resolvedTarget,
+          branchName,
+          autoCommitted: false,
+          conflict: false,
+          removed: false,
+          reason: 'Base repository has uncommitted tracked edits. Commit or stash them before merging.',
+        };
+      }
+
+      if (resolvedTarget !== 'HEAD') {
+        const currentBranchRes = await runGit(this.projectRoot, ['rev-parse', '--abbrev-ref', 'HEAD']);
+        if ((currentBranchRes.ok ? currentBranchRes.stdout.trim() : '') !== resolvedTarget) {
+          const checkoutRes = await runGit(this.projectRoot, ['checkout', resolvedTarget]);
+          if (!checkoutRes.ok) {
+            return {
+              merged: false,
+              targetBranch: resolvedTarget,
+              branchName,
+              autoCommitted: false,
+              conflict: false,
+              removed: false,
+              reason: `Could not switch base repo to branch "${resolvedTarget}": ${checkoutRes.stderr.trim()}`,
+            };
+          }
+        }
+      }
+
+      const mergeRes = await runGit(this.projectRoot, [
+        'merge',
+        '--no-ff',
+        '-m',
+        `Merge ${branchName} (sprint ${sprintId})`,
+        branchName,
+      ]);
+      if (!mergeRes.ok) {
+        const conflictsRes = await runGit(this.projectRoot, ['diff', '--name-only', '--diff-filter=U']);
+        const conflictFiles = conflictsRes.ok
+          ? conflictsRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+          : [];
+        await runGit(this.projectRoot, ['merge', '--abort']);
+        const combinedMsg = `${mergeRes.stdout}\n${mergeRes.stderr}`.trim();
+        return {
+          merged: false,
+          targetBranch: resolvedTarget,
+          branchName,
+          autoCommitted: false,
+          conflict: conflictFiles.length > 0 || /conflict|automatic merge failed|unmerged/i.test(combinedMsg),
+          conflictFiles,
+          removed: false,
+          reason: combinedMsg || 'Git merge failed cleanly and was aborted.',
+        };
+      }
+
+      if (worktreeExists) {
+        await this.unlinkManagedNodeModules(worktreePath);
+        const rmRes = await runGit(this.projectRoot, ['worktree', 'remove', '--force', worktreePath]);
+        if (!rmRes.ok && fs.existsSync(worktreePath)) {
+          await fs.promises.rm(worktreePath, { recursive: true, force: true });
+          await runGit(this.projectRoot, ['worktree', 'prune']);
+        }
+      }
+      await runGit(this.projectRoot, ['branch', '-d', branchName]);
+
+      return {
+        merged: true,
+        targetBranch: resolvedTarget,
+        branchName,
+        autoCommitted: false,
+        conflict: false,
+        removed: true,
+      };
+    });
+  }
+
+  /** Discards a sprint integration worktree and deletes `bw/sprint/<sprintId>` without modifying base HEAD. */
+  async discardSprint(sprintId: string): Promise<WorktreeFinalizeResult> {
+    return this.withRepoLock(async () => {
+      assertSafeSlug(sprintId, 'sprintId');
+      const branchName = buildSprintBranchName(sprintId);
+      const worktreePath = safeResolve(this.projectRoot, buildSprintWorktreeRelativePath(sprintId));
+      if (fs.existsSync(worktreePath)) {
+        await this.unlinkManagedNodeModules(worktreePath);
+        const rmRes = await runGit(this.projectRoot, ['worktree', 'remove', '--force', worktreePath]);
+        if (!rmRes.ok && fs.existsSync(worktreePath)) {
+          await fs.promises.rm(worktreePath, { recursive: true, force: true });
+          await runGit(this.projectRoot, ['worktree', 'prune']);
+        }
+      }
+      await runGit(this.projectRoot, ['branch', '-D', branchName]);
+      return {
+        removed: true,
+        worktreeRetained: false,
+        worktreePath,
+        branchName,
+      };
+    });
   }
 
   private async linkSharedNodeModules(worktreePath: string): Promise<boolean> {

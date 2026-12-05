@@ -1,8 +1,7 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,6 +11,7 @@ import {
   AgentRosterDocumentSchema,
   BoardDocumentSchema,
   COMPANY_MEMORY_MAX_BYTES,
+  areTaskDependenciesMet,
   renderBoardMarkdown,
   SafeEntityIdSchema,
   TaskMailSchema,
@@ -26,6 +26,7 @@ import {
 import type { AgentActivityEvent } from '@shared/events';
 import { readContainedText, safeResolve } from '../security/fsContainment';
 import { readJsonWithQuarantine, renameWithWin32Retry, writeAtomic } from './atomicFs';
+import { withFileLock } from './fileLock';
 import { GitStateCommitter, type GitCommitterOptions } from './gitCommitter';
 import { registerGitInfoExclude } from './worktreeManager';
 
@@ -78,6 +79,25 @@ function compactMemorySectionToByteBudget(markdown: string, maxBytes: number): s
   return lines.join('\n');
 }
 
+export class BoardRevisionConflictError extends Error {
+  readonly code = 'BOARD_REVISION_CONFLICT';
+  readonly expectedRevision: number;
+  readonly actualRevision: number;
+
+  constructor(expectedRevision: number, actualRevision: number) {
+    super(
+      `Board revision conflict: expected ${expectedRevision}, found ${actualRevision}. Reload the board and retry.`,
+    );
+    this.name = 'BoardRevisionConflictError';
+    this.expectedRevision = expectedRevision;
+    this.actualRevision = actualRevision;
+  }
+}
+
+function sanitizeLockKey(key: string): string {
+  return key.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 120);
+}
+
 function insertIntoMarkdownSection(
   markdown: string,
   section: MemorySectionHeading,
@@ -123,6 +143,8 @@ export class WorkspaceBus {
   private readonly initialSprintGoal: string;
   private readonly onCorruptRecovered?: WorkspaceBusOptions['onCorruptRecovered'];
   private readonly domainLocks = new Map<string, Promise<void>>();
+  private readonly heldLockKeys = new AsyncLocalStorage<Set<string>>();
+  private readonly lockRoot: string;
   private readonly mailSubscribers = new Set<(mail: TaskMail, filename: string) => void>();
 
   onMailSent(listener: (mail: TaskMail, filename: string) => void): () => void {
@@ -133,6 +155,7 @@ export class WorkspaceBus {
   constructor(projectRoot: string, options: WorkspaceBusOptions = {}) {
     this.projectRoot = path.resolve(projectRoot);
     this.busRoot = path.join(this.projectRoot, '.bhaaratxa');
+    this.lockRoot = path.join(this.busRoot, 'locks');
     this.projectName = options.projectName ?? path.basename(this.projectRoot);
     this.initialSprintGoal = options.sprintGoal ?? '';
     this.onCorruptRecovered = options.onCorruptRecovered;
@@ -237,6 +260,15 @@ export class WorkspaceBus {
   }
 
   async saveBoard(board: BoardDocument, reason = 'Update sprint board'): Promise<BoardDocument> {
+    return this.withLock('board', () => this.saveBoardLocked(board, reason));
+  }
+
+  /** Caller must already hold the `board` lock. Enforces compare-and-swap on `revision`. */
+  async saveBoardLocked(board: BoardDocument, reason: string): Promise<BoardDocument> {
+    const current = await this.loadBoard();
+    if (current.revision !== board.revision) {
+      throw new BoardRevisionConflictError(board.revision, current.revision);
+    }
     const nextBoard: BoardDocument = BoardDocumentSchema.parse({
       ...board,
       revision: board.revision + 1,
@@ -257,7 +289,7 @@ export class WorkspaceBus {
       } else {
         updatedTasks[idx] = parsedTask;
       }
-      await this.saveBoard({ ...board, tasks: updatedTasks }, `Upsert task ${parsedTask.id} (${parsedTask.column})`);
+      await this.saveBoardLocked({ ...board, tasks: updatedTasks }, `Upsert task ${parsedTask.id} (${parsedTask.column})`);
       return parsedTask;
     });
   }
@@ -273,8 +305,55 @@ export class WorkspaceBus {
       const nextTasks = board.tasks
         .filter((t) => t.id !== taskId)
         .map((t) => (t.dependsOn.includes(taskId) ? { ...t, dependsOn: t.dependsOn.filter((d) => d !== taskId) } : t));
-      await this.saveBoard({ ...board, tasks: nextTasks }, `Delete task ${taskId}`);
+      await this.saveBoardLocked({ ...board, tasks: nextTasks }, `Delete task ${taskId}`);
       return true;
+    });
+  }
+
+  /** Acquires the cross-process board lock so atomic multi-step task creations/mutations never collide. */
+  async withBoardLock<T>(fn: () => Promise<T>): Promise<T> {
+    return this.withLock('board', fn);
+  }
+
+  /** Allocates the next unique `BW-NNN` task ID inside a locked `board.json` mutation. */
+  allocateNextTaskId(board: BoardDocument, prefix = 'BW'): string {
+    let maxNum = 100;
+    const re = new RegExp(`^${prefix}-(\\d+)$`);
+    for (const task of board.tasks) {
+      const m = re.exec(task.id);
+      if (m) {
+        const parsed = Number.parseInt(m[1]!, 10);
+        if (Number.isFinite(parsed) && parsed > maxNum) {
+          maxNum = parsed;
+        }
+      }
+    }
+    let nextNum = maxNum + 1;
+    while (board.tasks.some((t) => t.id === `${prefix}-${nextNum}`)) {
+      nextNum += 1;
+    }
+    return `${prefix}-${nextNum}`;
+  }
+
+  async createTaskLocked(
+    input: Omit<BoardTask, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
+    reason?: string,
+  ): Promise<BoardTask> {
+    return this.withLock('board', async () => {
+      const board = await this.loadBoard();
+      const id = input.id ?? this.allocateNextTaskId(board);
+      const now = new Date().toISOString();
+      const task = BoardDocumentSchema.shape.tasks.element.parse({
+        ...input,
+        id,
+        createdAt: now,
+        updatedAt: now,
+      });
+      const updatedTasks = board.tasks.some((t) => t.id === id)
+        ? board.tasks.map((t) => (t.id === id ? task : t))
+        : [...board.tasks, task];
+      await this.saveBoardLocked({ ...board, tasks: updatedTasks }, reason ?? `Create task ${task.id}`);
+      return task;
     });
   }
 
@@ -289,12 +368,11 @@ export class WorkspaceBus {
 
       const current = board.tasks[idx]!;
       if (nextColumn === 'in_progress' && current.dependsOn.length > 0) {
-        const unfinished = current.dependsOn.filter((depId) => {
-          const dep = board.tasks.find((t) => t.id === depId);
-          return !dep || dep.column !== 'done';
-        });
-        if (unfinished.length > 0) {
-          throw new Error(`Task "${taskId}" cannot enter in_progress until dependencies are done: ${unfinished.join(', ')}`);
+        const depCheck = areTaskDependenciesMet(current, board.tasks);
+        if (!depCheck.met) {
+          throw new Error(
+            `Task "${taskId}" cannot enter in_progress until dependencies settle (review/done): ${depCheck.missingIds.join(', ')}`,
+          );
         }
       }
 
@@ -307,7 +385,7 @@ export class WorkspaceBus {
 
       const nextTasks = [...board.tasks];
       nextTasks[idx] = updated;
-      await this.saveBoard({ ...board, tasks: nextTasks }, `Transition ${taskId} -> ${nextColumn}`);
+      await this.saveBoardLocked({ ...board, tasks: nextTasks }, `Transition ${taskId} -> ${nextColumn}`);
       return updated;
     });
   }
@@ -414,7 +492,7 @@ export class WorkspaceBus {
         return task;
       });
       if (changed) {
-        await this.saveBoard({ ...board, tasks: nextTasks }, `Unassign open tasks for removed agent ${agentId}`);
+        await this.saveBoardLocked({ ...board, tasks: nextTasks }, `Unassign open tasks for removed agent ${agentId}`);
       }
     });
 
@@ -568,6 +646,10 @@ export class WorkspaceBus {
   }
 
   async appendEvent(event: AgentActivityEvent): Promise<void> {
+    // High-frequency streaming token deltas belong only on the live UI stream, not disk I/O.
+    if (event.type === 'agent.thought' && event.streaming) {
+      return;
+    }
     const eventsPath = safeResolve(this.busRoot, 'events.jsonl');
     await fs.promises.appendFile(eventsPath, `${JSON.stringify(event)}\n`, 'utf8');
   }
@@ -578,8 +660,18 @@ export class WorkspaceBus {
   }
 
   private withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const active = this.heldLockKeys.getStore();
+    if (active?.has(key)) {
+      return fn();
+    }
+    const lockPath = path.join(this.lockRoot, `${sanitizeLockKey(key)}.lock`);
+    const run = () => {
+      const nextSet = new Set(active);
+      nextSet.add(key);
+      return this.heldLockKeys.run(nextSet, () => withFileLock(lockPath, fn, { timeoutMs: 30_000 }));
+    };
     const prev = this.domainLocks.get(key) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
+    const next = prev.then(run, run);
     const settled = next.then(() => undefined, () => undefined);
     this.domainLocks.set(key, settled);
     return next;

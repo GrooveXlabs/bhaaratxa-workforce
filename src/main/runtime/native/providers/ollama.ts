@@ -1,12 +1,13 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import crypto from 'node:crypto';
 import {
   assertSafeOllamaEndpoint,
+  DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   iterateNdjsonObjects,
+  resolveOllamaEndpoint,
+  scrubSecrets,
   type ProviderAdapter,
   type ProviderStreamChunk,
   type ProviderTurnRequest,
@@ -16,23 +17,26 @@ export interface OllamaAdapterOptions {
   endpointUrl?: string;
   allowRemoteEndpoint?: boolean;
   fetchFn?: typeof fetch;
+  streamIdleTimeoutMs?: number;
 }
 
 /**
  * SSRF-guarded Ollama `/api/chat` NDJSON streaming adapter.
- * Strictly defaults to loopback `http://127.0.0.1:11434/api/chat` and always blocks
- * link-local / cloud metadata addresses.
+ * Respects `OLLAMA_HOST` override while defaulting to loopback `http://127.0.0.1:11434/api/chat`
+ * and always blocking link-local / cloud metadata addresses.
  */
 export class OllamaProviderAdapter implements ProviderAdapter {
   readonly id = 'ollama' as const;
-  private readonly endpointUrl: string;
+  private readonly explicitEndpointUrl?: string;
   private readonly allowRemoteEndpoint: boolean;
   private readonly fetchFn: typeof fetch;
+  private readonly streamIdleTimeoutMs: number;
 
   constructor(options: OllamaAdapterOptions = {}) {
-    this.endpointUrl = options.endpointUrl ?? 'http://127.0.0.1:11434/api/chat';
+    this.explicitEndpointUrl = options.endpointUrl;
     this.allowRemoteEndpoint = options.allowRemoteEndpoint ?? false;
     this.fetchFn = options.fetchFn ?? fetch;
+    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
   }
 
   async *streamTurn(
@@ -40,7 +44,8 @@ export class OllamaProviderAdapter implements ProviderAdapter {
     _apiKey: string | null,
     signal: AbortSignal,
   ): AsyncIterable<ProviderStreamChunk> {
-    const url = assertSafeOllamaEndpoint(this.endpointUrl, this.allowRemoteEndpoint);
+    const endpointUrl = resolveOllamaEndpoint(this.explicitEndpointUrl);
+    const url = assertSafeOllamaEndpoint(endpointUrl, this.allowRemoteEndpoint);
 
     const messages = [
       { role: 'system', content: req.systemPrompt },
@@ -76,10 +81,10 @@ export class OllamaProviderAdapter implements ProviderAdapter {
 
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
-      throw new Error(`Ollama HTTP ${response.status}: ${errText.slice(0, 400)}`);
+      throw new Error(`Ollama HTTP ${response.status}: ${scrubSecrets(errText).slice(0, 400)}`);
     }
 
-    for await (const obj of iterateNdjsonObjects(response.body)) {
+    for await (const obj of iterateNdjsonObjects(response.body, this.streamIdleTimeoutMs)) {
       const msg = obj.message as {
         content?: string;
         tool_calls?: Array<{ function?: { name?: string; arguments?: Record<string, unknown> } }>;

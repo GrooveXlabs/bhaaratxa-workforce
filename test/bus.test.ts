@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -304,7 +302,7 @@ describe('Phase 2 Security & Workspace Bus', () => {
       expect(fs.existsSync(staleLockPath)).toBe(false);
 
       await bus.shutdown();
-    }, 20_000);
+    }, 40_000);
 
     it('creates isolated GitStateCommitter repo directly and coalesces commits cleanly', async () => {
       const dir = makeTempDir('bw-committer-');

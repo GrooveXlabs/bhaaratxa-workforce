@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import type { SpeechAct } from './busTypes';
 
@@ -117,7 +115,7 @@ export type AgentActivityEvent =
       fromAgentId: string;
       toAgentId: string;
       taskId: string;
-      trigger: 'mail' | 'dependency_unblocked';
+      trigger: 'mail' | 'dependency_unblocked' | 'sprint_parallel';
     }
   | {
       type: 'pty.output';

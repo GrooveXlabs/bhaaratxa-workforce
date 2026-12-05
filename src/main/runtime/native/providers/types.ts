@@ -1,10 +1,41 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import net from 'node:net';
 import type { ProviderId } from '@shared/busTypes';
+import { BhaaratxaError, scrubSecrets } from '@shared/errors';
+
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 90_000;
+
+export { scrubSecrets };
+
+/** Parses serialized tool/SSE JSON defensively so malformed frames never crash multi-turn loops. */
+export function safeParseJsonObject(raw: string): Record<string, unknown> {
+  if (!raw || raw.trim().length === 0) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return { value: parsed };
+  } catch {
+    return { _rawMalformedJson: raw.slice(0, 1024) };
+  }
+}
+
+export function resolveOllamaEndpoint(explicitUrl?: string, env: NodeJS.ProcessEnv = process.env): string {
+  const candidate = explicitUrl?.trim() || env.OLLAMA_HOST?.trim();
+  if (!candidate || candidate.length === 0) {
+    return 'http://127.0.0.1:11434/api/chat';
+  }
+  const normalized = /^https?:\/\//i.test(candidate) ? candidate : `http://${candidate}`;
+  if (normalized.endsWith('/api/chat')) {
+    return normalized;
+  }
+  return `${normalized.replace(/\/+$/, '')}/api/chat`;
+}
 
 export interface ProviderMessage {
   role: 'user' | 'assistant' | 'tool';
@@ -140,9 +171,10 @@ export function assertSafeOllamaEndpoint(rawUrl: string, allowRemoteEndpoint = f
   return parsed;
 }
 
-/** Shared SSE frame iterator decoding `event:` / `data:` blocks across streaming adapters. */
+/** Shared SSE frame iterator decoding `event:` / `data:` blocks with an idle-chunk timeout. */
 export async function* iterateSseFrames(
   body: ReadableStream<Uint8Array> | null,
+  idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 ): AsyncIterable<{ event: string; data: string }> {
   if (!body) {
     return;
@@ -151,9 +183,33 @@ export async function* iterateSseFrames(
   const decoder = new TextDecoder();
   let buffer = '';
 
+  const readNextWithTimeout = async () => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            void reader.cancel().catch(() => undefined);
+            reject(
+              new BhaaratxaError({
+                code: 'BW_STREAM_IDLE_TIMEOUT',
+                what: `Provider stream stalled with no data for ${idleTimeoutMs}ms.`,
+                fix: 'Retry the request or verify upstream provider availability.',
+                recovery: { safeToRetry: true, sideEffects: 'none' },
+              }),
+            );
+          }, idleTimeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  };
+
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = await readNextWithTimeout();
       if (done) {
         break;
       }
@@ -203,9 +259,10 @@ function parseSseBlock(block: string): { event: string; data: string } | null {
   return { event, data: dataLines.join('\n') };
 }
 
-/** Shared newline-delimited JSON iterator for Ollama streaming responses. */
+/** Shared newline-delimited JSON iterator for Ollama streaming responses with idle-chunk timeout. */
 export async function* iterateNdjsonObjects(
   body: ReadableStream<Uint8Array> | null,
+  idleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 ): AsyncIterable<Record<string, unknown>> {
   if (!body) {
     return;
@@ -214,9 +271,33 @@ export async function* iterateNdjsonObjects(
   const decoder = new TextDecoder();
   let buffer = '';
 
+  const readNextWithTimeout = async () => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            void reader.cancel().catch(() => undefined);
+            reject(
+              new BhaaratxaError({
+                code: 'BW_STREAM_IDLE_TIMEOUT',
+                what: `Ollama stream stalled with no data for ${idleTimeoutMs}ms.`,
+                fix: 'Check local Ollama service health and retry.',
+                recovery: { safeToRetry: true, sideEffects: 'none' },
+              }),
+            );
+          }, idleTimeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  };
+
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = await readNextWithTimeout();
       if (done) {
         break;
       }

@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,6 +11,8 @@ export type FsContainmentErrorCode =
   | 'UNC_PATH'
   | 'WIN32_RESERVED_NAME'
   | 'PATH_TRAVERSAL'
+  | 'PATH_PROTECTED'
+  | 'RACE_DETECTED'
   | 'SYMLINK_ESCAPE'
   | 'DANGLING_SYMLINK'
   | 'NOT_REGULAR_FILE';
@@ -238,4 +238,80 @@ export function readContainedText(rootDir: string, candidatePath: string, maxByt
   } finally {
     fs.closeSync(fd);
   }
+}
+
+const PROTECTED_ROOT_DIRS = new Set(['.git', '.bhaaratxa', '.bhaaratxa-worktrees']);
+const PROTECTED_ENV_RE = /^\.env(?:\.|$)/i;
+
+/**
+ * Resolves a writable/deletable path inside a task worktree while blocking sensitive
+ * internals (`.git` file or folder, `.bhaaratxa/`, `.bhaaratxa-worktrees/`, `.env*`).
+ */
+export function assertMutableWorktreePath(worktreeRoot: string, candidatePath: string): string {
+  const safePath = safeResolve(worktreeRoot, candidatePath);
+  const realRoot = canonicalizeRoot(worktreeRoot);
+  const rel = path.relative(realRoot, safePath);
+  const segments = rel.split(path.sep).filter((seg) => seg.length > 0 && seg !== '.');
+
+  if (segments.length === 0) {
+    throw new FsContainmentError('PATH_PROTECTED', candidatePath, 'Refusing mutation on worktree root directory.');
+  }
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const segLower = segments[i]!.toLowerCase();
+    if (PROTECTED_ROOT_DIRS.has(segLower)) {
+      throw new FsContainmentError(
+        'PATH_PROTECTED',
+        candidatePath,
+        `Refusing mutation inside protected internal path segment "${segments[i]}".`,
+      );
+    }
+    if (i === segments.length - 1 && PROTECTED_ENV_RE.test(segments[i]!)) {
+      throw new FsContainmentError(
+        'PATH_PROTECTED',
+        candidatePath,
+        `Refusing mutation on protected environment secret file "${segments[i]}".`,
+      );
+    }
+  }
+
+  return safePath;
+}
+
+/**
+ * Deletes a single regular file inside `worktreeRoot` after asserting containment and verifying
+ * parent + target `(dev, ino)` identity across lstat checks to defeat directory-swap races.
+ */
+export function deleteContainedFile(worktreeRoot: string, candidatePath: string): { safePath: string; bytesDeleted: number } {
+  const safePath = assertMutableWorktreePath(worktreeRoot, candidatePath);
+  const parentDir = path.dirname(safePath);
+
+  const parentBefore = fs.lstatSync(parentDir);
+  const targetBefore = fs.lstatSync(safePath);
+  if (targetBefore.isSymbolicLink()) {
+    throw new FsContainmentError('SYMLINK_ESCAPE', candidatePath, 'Refusing to unlink a symbolic link target.');
+  }
+  if (!targetBefore.isFile()) {
+    throw new FsContainmentError('NOT_REGULAR_FILE', candidatePath, 'delete_file only supports regular files, not directories.');
+  }
+
+  const recheckPath = assertMutableWorktreePath(worktreeRoot, candidatePath);
+  const parentAfter = fs.lstatSync(path.dirname(recheckPath));
+  const targetAfter = fs.lstatSync(recheckPath);
+
+  if (
+    parentBefore.dev !== parentAfter.dev ||
+    parentBefore.ino !== parentAfter.ino ||
+    targetBefore.dev !== targetAfter.dev ||
+    targetBefore.ino !== targetAfter.ino
+  ) {
+    throw new FsContainmentError(
+      'RACE_DETECTED',
+      candidatePath,
+      'Parent directory or file inode changed between verification and unlink; aborted.',
+    );
+  }
+
+  fs.unlinkSync(recheckPath);
+  return { safePath: recheckPath, bytesDeleted: targetAfter.size };
 }

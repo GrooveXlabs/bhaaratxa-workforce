@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,6 +7,7 @@ import { z } from 'zod';
 import { ProviderIdSchema, type ProviderId } from '@shared/busTypes';
 import type { ConfiguredSecretSummary } from '@shared/ipc';
 import { writeAtomic } from '../bus/atomicFs';
+import { withFileLock } from '../bus/fileLock';
 
 export interface SafeStorageBackend {
   isEncryptionAvailable(): boolean;
@@ -57,6 +56,8 @@ export class KeyVault {
   readonly vaultFilePath: string;
   private readonly backend: SafeStorageBackend;
   private doc: KeyVaultDocument | null = null;
+  private docMtimeMs: number | null = null;
+  private docSize: number | null = null;
   private writeChain: Promise<void> = Promise.resolve();
 
   constructor(userDataDir: string, backend: SafeStorageBackend, filename = 'bhaaratxa-keys.vault.json') {
@@ -73,32 +74,59 @@ export class KeyVault {
   }
 
   private async loadDoc(): Promise<KeyVaultDocument> {
-    if (this.doc !== null) {
+    let stat: fs.Stats | null = null;
+    try {
+      stat = await fs.promises.stat(this.vaultFilePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error(
+          `Failed reading key vault "${this.vaultFilePath}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    if (stat === null) {
+      const fresh: KeyVaultDocument = {
+        schemaVersion: 1,
+        providerKeys: {},
+      };
+      this.doc = fresh;
+      this.docMtimeMs = null;
+      this.docSize = null;
+      return fresh;
+    }
+
+    if (this.doc !== null && this.docMtimeMs === stat.mtimeMs && this.docSize === stat.size) {
       return this.doc;
     }
+
     try {
       const rawText = await fs.promises.readFile(this.vaultFilePath, 'utf8');
       const parsed = KeyVaultDocumentSchema.parse(JSON.parse(rawText));
       this.doc = parsed;
+      this.docMtimeMs = stat.mtimeMs;
+      this.docSize = stat.size;
       return parsed;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        const fresh: KeyVaultDocument = {
-          schemaVersion: 1,
-          providerKeys: {},
-        };
-        this.doc = fresh;
-        return fresh;
-      }
       throw new Error(`Failed reading key vault "${this.vaultFilePath}": ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   private enqueueWrite(fn: (doc: KeyVaultDocument) => void): Promise<void> {
     const task = this.writeChain.then(async () => {
-      const doc = await this.loadDoc();
-      fn(doc);
-      await writeAtomic(this.vaultFilePath, `${JSON.stringify(doc, null, 2)}\n`);
+      await withFileLock(`${this.vaultFilePath}.lock`, async () => {
+        // Re-read inside the cross-process lock so Desktop and CLI writers never
+        // clobber each other's encrypted records.
+        this.doc = null;
+        this.docMtimeMs = null;
+        this.docSize = null;
+        const doc = await this.loadDoc();
+        fn(doc);
+        await writeAtomic(this.vaultFilePath, `${JSON.stringify(doc, null, 2)}\n`);
+        this.doc = doc;
+        this.docMtimeMs = null;
+        this.docSize = null;
+      });
     });
     this.writeChain = task.catch(() => undefined);
     return task;

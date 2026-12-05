@@ -1,6 +1,6 @@
 /*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
  */
 
 :root {
@@ -137,9 +137,28 @@ body,
   transition: border-color 120ms ease, background 120ms ease;
 }
 
-.bw-btn:hover {
+.bw-btn:hover:not(:disabled) {
   border-color: var(--bw-border-strong);
   background: var(--bw-surface-hover);
+}
+
+.bw-btn:focus-visible,
+.bw-nav-btn:focus-visible,
+.bw-input:focus-visible,
+.bw-select:focus-visible,
+.bw-textarea:focus-visible,
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--bw-accent);
+  outline-offset: 1px;
+}
+
+.bw-btn:disabled,
+.bw-input:disabled,
+.bw-select:disabled,
+.bw-textarea:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .bw-btn-primary {
@@ -148,8 +167,51 @@ body,
   border-color: #f4f4f5;
 }
 
-.bw-btn-primary:hover {
+.bw-btn-primary:hover:not(:disabled) {
   background: #e4e4e7;
+}
+
+.bw-modal-card {
+  width: min(580px, calc(100vw - 32px));
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  border-color: var(--bw-border-strong);
+}
+
+.bw-segmented {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 5px;
+  border: 1px solid var(--bw-border);
+  background: #09090c;
+  gap: 2px;
+}
+
+.bw-segmented-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--bw-text-muted);
+  border-radius: 4px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.bw-segmented-btn-active {
+  background: #1b1d26;
+  border-color: var(--bw-border-strong);
+  color: var(--bw-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
 }
 
 .bw-badge {

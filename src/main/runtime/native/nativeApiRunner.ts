@@ -1,15 +1,15 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import crypto from 'node:crypto';
 import type { ProviderId } from '@shared/busTypes';
+import { scrubSecrets, toCliErrorEnvelope } from '@shared/errors';
 import type { AgentActivityEvent } from '@shared/events';
 import { CircuitBreaker } from '../../bus/circuitBreaker';
 import { WorkspaceBus } from '../../bus/workspaceBus';
 import { KeyVault } from '../../security/keyVault';
 import { ApprovalGate } from '../approvalGate';
+import { estimateModelUsdCost, SprintBudgetLedger } from '../sprintBudget';
 import type { ProviderAdapter, ProviderMessage } from './providers/types';
 import { executeNativeTool, NATIVE_AGENT_TOOLS } from './toolExecutor';
 
@@ -20,6 +20,9 @@ export interface NativeRunRequest {
   model: string;
   systemPrompt: string;
   initialPrompt: string;
+  priorMessages?: ProviderMessage[];
+  isLeadAgent?: boolean;
+  budgetLedger?: SprintBudgetLedger;
   maxTurns?: number;
   signal?: AbortSignal;
 }
@@ -28,12 +31,14 @@ export interface NativeRunResult {
   completed: boolean;
   turnsExecuted: number;
   finalText: string;
+  messages?: ProviderMessage[];
   haltedByBreaker: boolean;
   totalInputTokens: number;
   totalOutputTokens: number;
 }
 
 const DEFAULT_MAX_TURNS = 24;
+const MAX_TOOL_MESSAGE_CHARS = 16_384;
 
 export const PROVIDER_ENV_KEY_NAMES: Record<ProviderId, readonly string[]> = {
   gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
@@ -59,17 +64,6 @@ export function resolveProviderApiKeyFromEnv(
   return null;
 }
 
-function estimateUsdCost(provider: ProviderId, inputTokens: number, outputTokens: number, cacheReadTokens: number): number {
-  if (provider === 'ollama') {
-    return 0;
-  }
-  // Conservative blended pricing estimator (USD per 1M tokens) for budget guardrails.
-  const inputRate = 0.000001;
-  const outputRate = 0.000004;
-  const cacheRate = 0.00000025;
-  return inputTokens * inputRate + outputTokens * outputRate + cacheReadTokens * cacheRate;
-}
-
 /**
  * Mode A native HTTPS tool-calling runner executing bounded multi-turn sessions inside
  * an isolated git worktree with KeyVault secret retrieval, CircuitBreaker guardrails, and HITL ApprovalGate.
@@ -81,6 +75,7 @@ export class NativeApiRunner {
   private readonly adapters: Map<ProviderId, ProviderAdapter>;
   private readonly keyVault?: KeyVault;
   private readonly resolveApiKey?: (providerId: ProviderId) => Promise<string | null> | string | null;
+  private readonly onBoardUpdated?: () => void;
   private readonly emitEvent: (event: AgentActivityEvent) => void;
 
   constructor(deps: {
@@ -90,6 +85,7 @@ export class NativeApiRunner {
     adapters: Map<ProviderId, ProviderAdapter>;
     keyVault?: KeyVault;
     resolveApiKey?: (providerId: ProviderId) => Promise<string | null> | string | null;
+    onBoardUpdated?: () => void;
     emitEvent: (event: AgentActivityEvent) => void;
   }) {
     this.bus = deps.bus;
@@ -98,6 +94,7 @@ export class NativeApiRunner {
     this.adapters = deps.adapters;
     this.keyVault = deps.keyVault;
     this.resolveApiKey = deps.resolveApiKey;
+    this.onBoardUpdated = deps.onBoardUpdated;
     this.emitEvent = deps.emitEvent;
   }
 
@@ -112,11 +109,16 @@ export class NativeApiRunner {
     req.signal?.addEventListener('abort', externalAbort, { once: true });
 
     const maxTurns = req.maxTurns ?? DEFAULT_MAX_TURNS;
-    const messages: ProviderMessage[] = [{ role: 'user', content: req.initialPrompt }];
+    const messages: ProviderMessage[] = [
+      ...(req.priorMessages ?? []),
+      { role: 'user', content: req.initialPrompt },
+    ];
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let turnsExecuted = 0;
     let finalText = '';
+
+    const detachBudgetAbort = req.budgetLedger?.registerAbortHandler(() => controller.abort());
 
     this.emitEvent({
       type: 'agent.lifecycle',
@@ -129,12 +131,27 @@ export class NativeApiRunner {
 
     try {
       for (let turn = 0; turn < maxTurns; turn += 1) {
-        if (controller.signal.aborted || this.breaker.isExecutionHalted(req.agentId)) {
+        if (controller.signal.aborted || this.breaker.isExecutionHalted(req.agentId) || req.budgetLedger?.isBreached()) {
           return {
             completed: false,
             turnsExecuted,
             finalText,
-            haltedByBreaker: this.breaker.isExecutionHalted(req.agentId),
+            messages,
+            haltedByBreaker: this.breaker.isExecutionHalted(req.agentId) || Boolean(req.budgetLedger?.isBreached()),
+            totalInputTokens,
+            totalOutputTokens,
+          };
+        }
+
+        const worstCaseTurnUsd = providerId === 'ollama' ? 0 : 0.05;
+        const reservation = req.budgetLedger ? req.budgetLedger.reserveTurn(req.agentId, worstCaseTurnUsd, 4096) : null;
+        if (req.budgetLedger && !reservation) {
+          return {
+            completed: false,
+            turnsExecuted,
+            finalText,
+            messages,
+            haltedByBreaker: true,
             totalInputTokens,
             totalOutputTokens,
           };
@@ -182,7 +199,8 @@ export class NativeApiRunner {
             }
           }
         } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err);
+          req.budgetLedger?.settleTurn(reservation?.id ?? null, 0, 0);
+          const detail = scrubSecrets(err instanceof Error ? err.message : String(err));
           const errStep = this.breaker.recordProviderError(req.agentId, detail);
           if (errStep.tier === 'stopped' || controller.signal.aborted) {
             this.emitEvent({
@@ -197,7 +215,8 @@ export class NativeApiRunner {
               completed: false,
               turnsExecuted,
               finalText,
-              haltedByBreaker: errStep.tier === 'stopped',
+              messages,
+              haltedByBreaker: errStep.tier === 'stopped' || Boolean(req.budgetLedger?.isBreached()),
               totalInputTokens,
               totalOutputTokens,
             };
@@ -208,7 +227,15 @@ export class NativeApiRunner {
         turnsExecuted += 1;
         totalInputTokens += turnIn;
         totalOutputTokens += turnOut;
-        const estimatedUsd = estimateUsdCost(providerId, turnIn, turnOut, turnCacheRead);
+        const estimatedUsd = estimateModelUsdCost(
+          providerId,
+          req.model,
+          turnIn,
+          turnOut,
+          turnCacheRead,
+          req.budgetLedger?.pricingOverrides,
+        );
+        req.budgetLedger?.settleTurn(reservation?.id ?? null, estimatedUsd, turnIn + turnOut);
 
         if (turnIn > 0 || turnOut > 0 || turnCacheRead > 0) {
           this.emitEvent({
@@ -234,6 +261,13 @@ export class NativeApiRunner {
 
         if (assistantText) {
           finalText = assistantText;
+          this.emitEvent({
+            type: 'agent.thought',
+            ts: new Date().toISOString(),
+            agentId: req.agentId,
+            text: assistantText,
+            streaming: false,
+          });
         }
 
         messages.push({
@@ -283,6 +317,7 @@ export class NativeApiRunner {
             completed: true,
             turnsExecuted,
             finalText,
+            messages,
             haltedByBreaker: false,
             totalInputTokens,
             totalOutputTokens,
@@ -295,7 +330,13 @@ export class NativeApiRunner {
               role: 'tool',
               toolCallId: call.id,
               toolName: call.name,
-              content: JSON.stringify({ error: `Tool "${call.name}" is constrained by CircuitBreaker.` }),
+              content: JSON.stringify({
+                ok: false,
+                code: 'BW_TOOL_BLOCKED_BY_BREAKER',
+                what: `Tool "${call.name}" is constrained by CircuitBreaker.`,
+                fix: 'Use a different tool or complete the task with remaining allowed tools.',
+                recovery: { safeToRetry: false, sideEffects: 'none' },
+              }),
             });
             continue;
           }
@@ -308,7 +349,7 @@ export class NativeApiRunner {
             agentId: req.agentId,
             callId,
             toolName: call.name,
-            summary: call.argumentsJson.slice(0, 120),
+            summary: scrubSecrets(call.argumentsJson).slice(0, 120),
           });
 
           let parsedArgs: Record<string, unknown> = {};
@@ -324,6 +365,7 @@ export class NativeApiRunner {
               bus: this.bus,
               approvalGate: this.approvalGate,
               signal: controller.signal,
+              isLeadAgent: req.isLeadAgent,
               onWorkspaceWrite: () => {
                 fileEditsCount += 1;
               },
@@ -333,12 +375,17 @@ export class NativeApiRunner {
               onMemoryUpdated: () => {
                 boardUpdatesCount += 1;
               },
+              onBoardUpdated: () => {
+                boardUpdatesCount += 1;
+                this.onBoardUpdated?.();
+              },
             });
             toolOk = true;
             distinctOkTools.add(call.name);
           } catch (err) {
             toolOk = false;
-            toolResultStr = JSON.stringify({ error: err instanceof Error ? err.message : String(err) });
+            const envelope = toCliErrorEnvelope(err, 'BW_TOOL_EXECUTION_FAILED');
+            toolResultStr = JSON.stringify(envelope);
           }
 
           this.emitEvent({
@@ -349,7 +396,7 @@ export class NativeApiRunner {
             toolName: call.name,
             ok: toolOk,
             durationMs: Math.max(0, Date.now() - startedAt),
-            summary: toolOk ? 'ok' : toolResultStr.slice(0, 120),
+            summary: toolOk ? 'ok' : scrubSecrets(toolResultStr).slice(0, 120),
           });
 
           const stepRes = this.breaker.recordToolCall(req.agentId, call.name, parsedArgs, toolOk);
@@ -357,11 +404,16 @@ export class NativeApiRunner {
             steeringDirectives.push(stepRes.steeringDirective);
           }
 
+          const compactResult =
+            toolResultStr.length > MAX_TOOL_MESSAGE_CHARS
+              ? `${toolResultStr.slice(0, MAX_TOOL_MESSAGE_CHARS)}\n...[truncated ${toolResultStr.length - MAX_TOOL_MESSAGE_CHARS} chars for context limit]`
+              : toolResultStr;
+
           messages.push({
             role: 'tool',
             toolCallId: call.id,
             toolName: call.name,
-            content: toolResultStr,
+            content: compactResult,
           });
         }
 
@@ -395,11 +447,13 @@ export class NativeApiRunner {
         completed: false,
         turnsExecuted,
         finalText,
-        haltedByBreaker: this.breaker.isExecutionHalted(req.agentId),
+        messages,
+        haltedByBreaker: this.breaker.isExecutionHalted(req.agentId) || Boolean(req.budgetLedger?.isBreached()),
         totalInputTokens,
         totalOutputTokens,
       };
     } finally {
+      detachBudgetAbort?.();
       req.signal?.removeEventListener('abort', externalAbort);
     }
   }

@@ -1,7 +1,5 @@
-/*
- * Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.
- * Proprietary & Confidential. Unauthorised copying, distribution, or reverse engineering is strictly prohibited.
- */
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
@@ -74,6 +72,17 @@ export const InspectorDrawer: React.FC = () => {
       void refreshTelemetry();
     }
   }, [inspectorOpen, activeTab, refreshWorktreeDiffs, refreshTelemetry]);
+
+  useEffect(() => {
+    if (!inspectorOpen) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        setInspectorOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [inspectorOpen, setInspectorOpen]);
 
   // Mount interactive @xterm/xterm for Mode B OpenCode ConPTY inspection & keyboard steering
   useEffect(() => {
@@ -572,7 +581,7 @@ export const InspectorDrawer: React.FC = () => {
             position: 'absolute',
             bottom: 76,
             right: 16,
-            boxShadow: '0 4px 16px rgba(0,0,0,0.6)',
+            border: '1px solid var(--bw-border-strong)',
           }}
         >
           Jump to Live ↓
