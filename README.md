@@ -7,7 +7,25 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 > Open-Core Autonomous Multi-Agent Engineering Studio & Terminal CLI (`bw`) - orchestrating AI engineers inside isolated Git worktrees with zero token markup, OS-gated execution consent, and local credential custody.
 
-Bhaaratxa Workforce coordinates autonomous AI software engineers (**Arjun**, **Priya**, **Kabir**, **Ananya**, **Vikram**) inside isolated per-task Git branches (`bw/<agent>/<task>`) stacked onto clean sprint branches (`bw/sprint/<sprintId>`), backed by a deterministic filesystem/Git coordination bus (`.bhaaratxa/`), tri-engine runtime support, human-in-the-loop approvals, OTLP span telemetry, and a procedural PixiJS v8 virtual studio.
+Bhaaratxa Workforce coordinates autonomous AI software engineers (**Arjun**, **Priya**, **Kabir**, **Ananya**, **Vikram**) inside isolated per-task Git branches (`bw/<taskId>-<role>`) stacked onto clean sprint branches (`bw/sprint/<sprintId>`), backed by a deterministic filesystem/Git coordination bus (`.bhaaratxa/`), tri-engine runtime support, human-in-the-loop approvals, OTLP span telemetry, and a procedural PixiJS v8 virtual studio.
+
+**Product & Downloads:** [bhaaratxa.com/workforce](https://www.bhaaratxa.com/workforce) &middot; **Docs & CLI Reference:** [bhaaratxa.com/workforce/docs](https://www.bhaaratxa.com/workforce/docs) &middot; **Latest Release:** [v0.3.0 Preview](https://github.com/GrooveXlabs/bhaaratxa-workforce/releases/tag/v0.3.0)
+
+---
+
+## Walkthrough Demo & Screenshots (`v0.3.0`)
+
+![BhaaratXa Workforce v0.3.0 Walkthrough](docs/media/workforce-demo.gif)
+
+- [Download 1080p-aspect Walkthrough Video (MP4)](docs/media/workforce-demo.mp4)
+
+| Studio Floor & Lead Bar | Tasks & Kanban | Preflight & CLI Diagnostics |
+|---|---|---|
+| ![Studio Floor](docs/media/01-studio-command-center.png) | ![Tasks & Kanban](docs/media/02-tasks-kanban.png) | ![Preflight & Keys](docs/media/03-preflight-and-cli.png) |
+
+| DPAPI Key Vault | Safety Consent & `bw` PATH | Diagnostics & Pre-release Channel |
+|---|---|---|
+| ![API Keys](docs/media/04-settings-api-keys.png) | ![CLI PATH](docs/media/05-settings-cli-path.png) | ![Updates & Releases](docs/media/06-settings-updates-prerelease.png) |
 
 ---
 
