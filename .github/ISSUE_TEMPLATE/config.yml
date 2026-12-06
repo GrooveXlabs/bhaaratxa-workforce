@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/GrooveXlabs/bhaaratxa-workforce/blob/main/SECURITY.md
+    about: Report security issues privately via SECURITY.md or admin@bhaaratxa.com.
+  - name: Documentation & Error Reference
+    url: https://www.bhaaratxa.com/workforce/docs/
+    about: Check CLI commands, security controls, and BW_* error remediation guides first.
+  - name: Enterprise Licensing & EULA
+    url: https://www.bhaaratxa.com/eula/
+    about: Review Apache-2.0 vs commercial licensing boundaries and enterprise SLA contacts.

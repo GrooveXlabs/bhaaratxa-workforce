@@ -64,9 +64,9 @@ In the Desktop app, open **API Keys & Settings** in the bottom-left rail to stor
   - **Mode B (`OpenCodePtyRunner`):** Windows-hardened ConPTY integration for `$0` OpenCode CLI sessions, 256 KB ring buffers, serialized 5-stage `PtySubmitter`, and loopback `127.0.0.1:4920` SSE hook tracking.
   - **AGY CLI (`AgyRunner`):** Optional local Antigravity CLI adapter inside bound task worktrees.
 - **Standalone & Portable CLI (`src/cli/`, `bw` / `scripts/bw.cmd`):**
-  - Full terminal workflow: `bw init`, `bw consent`, `bw status`, `bw hire`, `bw sprint`, `bw chat`, `bw answer`, `bw task add`, `bw run`, `bw diff`, `bw merge`, `bw discard`, and `bw ask`, with structured `CliErrorEnvelope` remediation codes (`--json`).
+  - Full terminal workflow: `bw init`, `bw consent`, `bw status`, `bw hire`, `bw sprint`, `bw chat`, `bw answer`, `bw task add`, `bw run`, `bw diff`, `bw merge`, `bw discard`, `bw undo`, `bw audit`, `bw replay`, and `bw ask`, with `--local-only`, `--dry-run`, and structured `CliErrorEnvelope` remediation codes (`--json`).
 - **Filesystem & Git Bus Enclave (`src/main/bus/` & `src/main/security/`):**
-  - Cross-process locked OS safety store (`~/.bhaaratxa/config.json`), 4-stage lexical + canonical symlink containment (`fsContainment.ts`), `.git`/`.env*` mutation blocks, `dev+ino` check-to-unlink protection, isolated `destructive_write` approval gates, `shell: false` direct execution, stacked `bw/sprint/<id>` branches, and 4-tier hysteresis loop protection (`circuitBreaker.ts`).
+  - Cross-process locked OS safety store (`~/.bhaaratxa/config.json`), 4-stage lexical + canonical symlink containment (`fsContainment.ts` blocking Win32 `C:foo`, ADS `:`, trailing dots), `.git`/`.env*` mutation blocks, pre-egress AWS/PEM scrubbing + strict `--local-only` loopback lock (`egressPolicy.ts`), SHA-256 hash-chained `.bhaaratxa/audit/exec.jsonl` (`execAuditLedger.ts`), `shell: false` direct execution, stacked `bw/sprint/<id>` branches, and 4-tier hysteresis loop protection (`circuitBreaker.ts`).
 - **Write-Only Encrypted KeyVault & Zero-Trust Shell (`src/main/index.ts`, `src/main/security/keyVault.ts`):**
   - Electron `safeStorage` (Windows DPAPI) encrypted credential storage with zero plaintext key exposure across IPC/preload; `contextIsolation: true`, `sandbox: true`, strict CSP (`script-src 'self'`), and opt-in prerelease updates (`allowPrerelease: false` default).
 - **Procedural 2D Studio (`src/renderer/`):**
@@ -76,11 +76,14 @@ In the Desktop app, open **API Keys & Settings** in the bottom-left rail to stor
 
 ## Documentation
 
+- [CONTRIBUTING.md](CONTRIBUTING.md) - Contributor setup, verification gates, SPDX headers, and security review boundaries.
+- [CHANGELOG.md](CHANGELOG.md) - Release notes (`v0.3.1` & `v0.3.0`).
 - [ARCHITECTURE_MAP.md](ARCHITECTURE_MAP.md) - Subsystems, trust boundaries, and architectural rationale.
 - [TECHNICAL_SOP.md](TECHNICAL_SOP.md) - Toolchain baseline, validation gates, and incident recovery runbook.
 - [SECURITY.md](SECURITY.md) - Vulnerability disclosure policy and security architecture controls.
 - [docs/ERRORS.md](docs/ERRORS.md) - Structured CLI and runtime error code catalog (`BW_*`).
-- [TODOS.md](TODOS.md) - Deferred post-v0.3.0 roadmap (signing, `@bhaaratxa/cli` split, OS sandbox).
+- [TODOS.md](TODOS.md) - Deferred roadmap (signing, `@bhaaratxa/cli` split, OS sandbox).
+- **Legal & Privacy Disclosures:** [bhaaratxa.com/eula](https://www.bhaaratxa.com/eula/) &middot; [bhaaratxa.com/privacy](https://www.bhaaratxa.com/privacy/) &middot; [bhaaratxa.com/terms](https://www.bhaaratxa.com/terms/)
 
 ---
 

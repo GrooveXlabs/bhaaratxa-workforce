@@ -1,0 +1,36 @@
+<!--
+Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+-->
+
+# Changelog
+
+All notable changes to Bhaaratxa Workforce are documented in this file.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.3.1] - 2026-12-06
+
+### Fixed
+
+- Configured `vite.cli.config.ts` (`emit-cli-package-json`) to emit `out/cli/package.json` with `"type": "module"`, eliminating Node `MODULE_TYPELESS_PACKAGE_JSON` warnings when invoking `node out/cli/index.js`.
+- Remediated lockfile transitive advisories so `npm audit --omit=dev --audit-level=moderate` reports zero runtime vulnerabilities.
+
+### Security
+
+- **Pre-egress secret scrubbing (`src/shared/errors.ts`, `src/main/security/egressPolicy.ts`):** Extended `scrubSecrets` to redact full multi-line and truncated/unterminated PEM private key blocks plus AWS access key prefixes (`AKIA`, `ASIA`, `AROA`, `AIDA`), enforced outbound before model calls in both `NativeApiRunner` and `bw ask`.
+- **Strict `--local-only` egress lock:** Added `isStrictLoopbackUrl` and `assertAllowedProviderEgress` (`BW_LOCAL_ONLY_EGRESS_BLOCKED`) across `UnifiedAgentRuntime`, `NativeApiRunner`, and `bw ask/chat/run/sprint`, blocking cloud providers and non-loopback `OLLAMA_HOST` overrides.
+- **Filesystem containment hardening (`src/main/security/fsContainment.ts`):** Added `assertLexicalPathSafe` rejecting Win32 drive-letter / drive-relative paths (`C:foo`), NTFS alternate data stream colons (`:`), and trailing dot/whitespace segments, backed by `test/fsContainmentFuzz.test.ts`.
+- **Tamper-evident execution ledger (`src/main/security/execAuditLedger.ts`):** Recorded `run_shell` invocations into SHA-256 hash-chained `.bhaaratxa/audit/exec.jsonl` protected by cross-process `${auditPath}.lock` locking.
+
+### Added
+
+- **`bw audit [--verify] [--task ID]` & `bw replay <seq|taskId>`:** Verify cryptographic audit chains fail-closed (`BW_AUDIT_CHAIN_INVALID`) and safely replay approved commands (`shell: false`).
+- **Propose-only `--dry-run` mode (`bw run`, `bw sprint`, `bw chat`):** Runs read-only inspection and tool proposals without executing file writes, deletes, edits, or shell commands (`BW_DRY_RUN_NATIVE_ONLY`).
+- **`bw undo <sprintId|taskId>`:** Safely discards unmerged sprint/task worktrees and blocks history-rewriting rollback of already-merged commits (`BW_UNDO_MERGED_COMMIT_PROTECTED`).
+- **Community & Legal Docs:** Added `CONTRIBUTING.md`, `CHANGELOG.md`, and `.github/ISSUE_TEMPLATE/`, alongside `www.bhaaratxa.com/eula` and Workforce custody disclosures on `www.bhaaratxa.com/privacy`.
+
+## [0.3.0] - 2026-12-05
+
+### Added
+
+- Initial open-core public release of Bhaaratxa Workforce Desktop & `bw` Terminal CLI: isolated per-task Git worktrees stacked onto `bw/sprint/<sprintId>`, Mode A BYOK native tool-calling, Mode B ConPTY integration, Windows DPAPI encrypted `KeyVault`, 4-stage containment, `ApprovalGate`, procedural PixiJS v8 studio, and release provenance generation (`SHA256SUMS.txt` + CycloneDX SBOM).

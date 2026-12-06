@@ -56,6 +56,18 @@ Every structured error returned by `bw` CLI (`--json`), IPC handlers, and native
 - **What:** Upstream provider rejected credentials (`401/403`), throttled (`429`), stalled past the 90s idle stream timeout, or hit `--timeout`.
 - **Fix:** Run **Test Key** to verify credentials/model ID, check upstream quota, or inspect `.bhaaratxa/logs/sprint-<id>.log`.
 
+### `BW_LOCAL_ONLY_EGRESS_BLOCKED`
+- **What:** Strict `--local-only` mode blocked a cloud AI provider (`airouter`, `gemini`, `openai`, `anthropic`, `openrouter`, `groq`), external CLI runtime, or non-loopback `OLLAMA_HOST`.
+- **Fix:** Use `--provider ollama` with loopback `OLLAMA_HOST=http://127.0.0.1:11434`, or omit `--local-only`.
+
+### `BW_DRY_RUN_NATIVE_ONLY`
+- **What:** `--dry-run` propose-only mode was invoked with an external CLI agent (`agy_cli` / `opencode_pty`) whose subprocess tools cannot be intercepted cleanly.
+- **Fix:** Use Mode A native execution (`--provider airouter` or `--provider ollama`) alongside `--dry-run`.
+
+### `BW_AUDIT_CHAIN_INVALID` / `BW_UNDO_MERGED_COMMIT_PROTECTED`
+- **What:** `.bhaaratxa/audit/exec.jsonl` failed SHA-256 hash-chain verification during `bw audit` / `bw replay`, or `bw undo` refused to rewrite commits already integrated onto the base branch.
+- **Fix:** Inspect `.bhaaratxa/audit/exec.jsonl` via `bw audit --verify --json`, and use explicit `git revert <sha>` for already-merged branches.
+
 ---
 
 ## Installer, PATH & Updater Diagnostics

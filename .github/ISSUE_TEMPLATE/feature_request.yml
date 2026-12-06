@@ -1,0 +1,35 @@
+name: Feature Request
+description: Propose an engineering improvement for Bhaaratxa Workforce
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Propose capabilities for the Apache-2.0 open core or enterprise workflows. Check `TODOS.md` before submitting.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What developer workflow or security boundary gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Describe expected CLI flags, error envelopes, or UI behavior.
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Target Surface
+      options:
+        - Terminal CLI (bw)
+        - Desktop Studio
+        - Runtime & Security Enclave
+        - Documentation
+        - Unsure
+    validations:
+      required: true

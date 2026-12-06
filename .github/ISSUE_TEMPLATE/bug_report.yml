@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a defect or unexpected behavior in Bhaaratxa Workforce Desktop or bw CLI
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a defect. For security vulnerabilities, do **not** open a public issue; follow `SECURITY.md` and email `admin@bhaaratxa.com`.
+  - type: input
+    id: version
+    attributes:
+      label: Workforce Version
+      description: Output of `node out/cli/index.js --version` or Desktop version.
+      placeholder: "v0.3.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 / 10 (x64)
+        - macOS
+        - Linux
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear summary of what happened vs what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Include exact `bw` flags or UI steps and expected vs actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Output / Error Code
+      description: Paste any `BW_*` error envelope or CLI output (scrub all secrets before posting).
+      render: shell
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Pre-submission Checks
+      options:
+        - label: I removed all API keys, tokens, and private paths from pasted logs.
+          required: true
+        - label: I confirmed this is not a security vulnerability (see SECURITY.md).
+          required: true
