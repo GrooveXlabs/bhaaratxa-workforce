@@ -96,6 +96,7 @@ export class AnthropicProviderAdapter implements ProviderAdapter {
 
     const response = await this.fetchFn(url, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': apiKey,

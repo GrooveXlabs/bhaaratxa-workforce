@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { OpenAiCompatProviderAdapter } from '../src/main/runtime/native/providers/openaiCompat';
 import { scrubSecrets } from '../src/shared/errors';
 import {
   assertAllowedProviderEgress,
@@ -224,5 +226,85 @@ describe('v0.3.1 Security Foundation: fsContainment Fuzz, Pre-Egress Scrubbing, 
     expect(bad.valid).toBe(false);
     expect(bad.brokenAtSeq).toBe(1);
     await expect(assertVerifiedExecAuditEntries(repo, false)).rejects.toThrow(/BW_AUDIT_CHAIN_INVALID|verification failed/);
+  });
+
+  it('scrubs AWS_SECRET_ACCESS_KEY, Stripe, DB URL passwords, JWT, npm, and PyPI tokens cleanly', () => {
+    const awsSecret = 'AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+    const stripeKey = 'sk_live_' + 'AbCdEf1234567890GhIjKl';
+    const dbUrl = 'postgresql://dbadmin:SuperSecretPass99@db.internal:5432/prod';
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+    const npmTok = 'npm_' + 'A1B2C3D4E5F6G7H8I9J0K1L2';
+    const pypiTok = 'pypi-' + 'AgEIcHlwaS5vcmcCJDk4NzY1NDMy';
+    const combined = [awsSecret, stripeKey, dbUrl, jwt, npmTok, pypiTok].join('\n');
+
+    const scrubbed = scrubSecrets(combined);
+    expect(scrubbed).not.toContain('wJalrXUtnFEMI/K7MDENG');
+    expect(scrubbed).not.toContain('AbCdEf1234567890');
+    expect(scrubbed).not.toContain('SuperSecretPass99');
+    expect(scrubbed).not.toContain('SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c');
+    expect(scrubbed).not.toContain('A1B2C3D4E5F6G7H8I9J0K1L2');
+    expect(scrubbed).not.toContain('AgEIcHlwaS5vcmcCJDk4NzY1NDMy');
+    expect(scrubbed).toContain('[REDACTED_JWT]');
+  });
+
+  it('rejects locally re-mined SHA-256 chains when outside-workspace HMAC key differs', async () => {
+    const repo = makeTempDir('bw-hmac-forge-');
+    const keyA = crypto.randomBytes(32);
+    const keyB = crypto.randomBytes(32);
+
+    const entry = await appendExecAuditEntry(
+      repo,
+      {
+        agentId: 'kabir',
+        command: 'npm test',
+        argv: ['npm', 'test'],
+        cwd: repo,
+        exitCode: 0,
+        durationMs: 10,
+        timedOut: false,
+        approvalDecisionId: 'apr_test_1',
+      },
+      { hmacKey: keyA },
+    );
+    expect(entry.hmacSha256).toBeTruthy();
+
+    const ok = await verifyExecAuditChain(repo, { hmacKey: keyA });
+    expect(ok.valid).toBe(true);
+    expect(ok.keyedHmacVerified).toBe(true);
+
+    const forgedKey = await verifyExecAuditChain(repo, { hmacKey: keyB });
+    expect(forgedKey.valid).toBe(false);
+    expect(forgedKey.reason).toContain('HMAC-SHA256 verification failed');
+  });
+
+  it('passes redirect:error on provider HTTP calls to prevent off-box redirect leakage', async () => {
+    let observedRedirect: string | undefined;
+    const mockFetch: typeof fetch = async (_input, init) => {
+      observedRedirect = init?.redirect;
+      return new Response(JSON.stringify({ error: { message: 'stopped' } }), { status: 400 });
+    };
+    const provider = new OpenAiCompatProviderAdapter('openai', {
+      endpointUrl: 'https://api.openai.com/v1/chat/completions',
+      fetchFn: mockFetch,
+    });
+
+    const controller = new AbortController();
+    const run = async (): Promise<void> => {
+      for await (const _chunk of provider.streamTurn(
+        {
+          model: 'gpt-4o-mini',
+          systemPrompt: 'hi',
+          messages: [{ role: 'user', content: 'ping' }],
+          tools: [],
+        },
+        'sk-local-test-token',
+        controller.signal,
+      )) {
+        // consume stream
+      }
+    };
+
+    await expect(run()).rejects.toThrow(/openai HTTP 400/);
+    expect(observedRedirect).toBe('error');
   });
 });

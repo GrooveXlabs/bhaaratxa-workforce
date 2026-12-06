@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
 import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -16,7 +17,7 @@ import { BhaaratxaError } from '@shared/errors';
 import { findRoleTemplate } from '@shared/roles';
 import { writeAtomic } from '../../bus/atomicFs';
 import { WorkspaceBus, type MemorySectionHeading } from '../../bus/workspaceBus';
-import { appendExecAuditEntry } from '../../security/execAuditLedger';
+import { appendExecAuditEntry, computeTextSha256 } from '../../security/execAuditLedger';
 import {
   assertMutableWorktreePath,
   deleteContainedFile,
@@ -369,6 +370,45 @@ async function searchWorktreeCode(worktreeRoot: string, query: string, globFilte
   return matches;
 }
 
+const GLOBAL_TOOLCHAIN_EXES = new Set([
+  'node',
+  'npm',
+  'npx',
+  'git',
+  'python',
+  'python3',
+  'cargo',
+  'go',
+  'bw',
+]);
+
+function isPathInsideDir(rootDir: string, candidatePath: string): boolean {
+  try {
+    const rel = path.relative(path.resolve(rootDir), path.resolve(candidatePath));
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+function computePackageManifestHash(worktreeRoot: string): string | null {
+  const pkgPath = path.join(worktreeRoot, 'package.json');
+  const lockPath = path.join(worktreeRoot, 'package-lock.json');
+  if (!fs.existsSync(pkgPath) && !fs.existsSync(lockPath)) {
+    return null;
+  }
+  const hash = crypto.createHash('sha256');
+  for (const filePath of [pkgPath, lockPath]) {
+    if (fs.existsSync(filePath)) {
+      hash.update(path.basename(filePath));
+      hash.update(':');
+      hash.update(fs.readFileSync(filePath));
+      hash.update('\0');
+    }
+  }
+  return hash.digest('hex');
+}
+
 function extractNodeScriptFromCmdShim(shimPath: string, shimContent: string): string | null {
   const shimDir = path.win32.dirname(shimPath);
   const nodeJsRe = /["']?((?:%~?dp0%|%~?dp0|%dp0%)[^"'\r\n]*?\.(?:mjs|cjs|js))["']?/gi;
@@ -393,24 +433,41 @@ async function resolveWin32DirectSpawn(
   args: readonly string[],
 ): Promise<{ command: string; args: string[] }> {
   const baseName = path.basename(rawExe);
+  const baseNoExt = baseName.replace(/\.(?:exe|cmd|bat|ps1)$/i, '').toLowerCase();
+  const isGlobalToolchain = GLOBAL_TOOLCHAIN_EXES.has(baseNoExt);
   const hasExt = /\.(?:exe|cmd|bat|ps1)$/i.test(baseName);
   const localBinDir = path.join(cwd, 'node_modules', '.bin');
   const candidates: string[] = [];
 
   if (path.isAbsolute(rawExe) || rawExe.includes('/') || rawExe.includes('\\')) {
+    if (isGlobalToolchain && isPathInsideDir(cwd, rawExe)) {
+      throw new ToolPolicyError({
+        code: 'BW_UNTRUSTED_TOOL_PATH',
+        what: `Refusing workspace-local override for global toolchain "${baseName}".`,
+        fix: 'Invoke the globally installed toolchain binary outside the untrusted workspace.',
+        recovery: { safeToRetry: false, sideEffects: 'none' },
+      });
+    }
     candidates.push(rawExe);
   } else {
-    if (!hasExt) {
-      candidates.push(path.join(localBinDir, `${baseName}.cmd`), path.join(localBinDir, `${baseName}.exe`));
-    } else {
-      candidates.push(path.join(localBinDir, baseName));
+    if (!isGlobalToolchain) {
+      if (!hasExt) {
+        candidates.push(path.join(localBinDir, `${baseName}.cmd`), path.join(localBinDir, `${baseName}.exe`));
+      } else {
+        candidates.push(path.join(localBinDir, baseName));
+      }
     }
     const whereOut = await new Promise<string[]>((resolve) => {
       execFile('where.exe', [rawExe], { cwd, timeout: 3000, windowsHide: true }, (_err, stdout) => {
         resolve((stdout ?? '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
       });
     });
-    candidates.push(...whereOut);
+    for (const found of whereOut) {
+      if (isGlobalToolchain && isPathInsideDir(cwd, found)) {
+        continue;
+      }
+      candidates.push(found);
+    }
   }
 
   for (const candidate of candidates) {
@@ -445,7 +502,7 @@ export async function execContainedShell(
   command: string,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
+): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean; resolvedPath?: string }> {
   const argv = tokenizeCommandArgv(command);
   if (!argv || argv.length === 0) {
     throw new ToolPolicyError({
@@ -512,6 +569,7 @@ export async function execContainedShell(
         stdout: stdoutBuf,
         stderr: stderrBuf,
         timedOut,
+        resolvedPath: spec.command,
       });
     });
   });
@@ -689,6 +747,9 @@ export async function executeNativeTool(
       const timeoutMs = typeof rawArgs.timeoutMs === 'number'
         ? Math.max(100, Math.min(MAX_SHELL_TIMEOUT_MS, Math.floor(rawArgs.timeoutMs)))
         : DEFAULT_SHELL_TIMEOUT_MS;
+      const manifestBindingTarget = parsedArgv?.[0]?.replace(/\.exe$/i, '').toLowerCase();
+      const bindManifest = manifestBindingTarget === 'npm' || manifestBindingTarget === 'npx';
+      const approvedManifestHash = bindManifest ? computePackageManifestHash(ctx.worktreeRoot) : null;
       const outcome = await ctx.approvalGate.requestApproval({
         agentId: ctx.agentId,
         action: 'run_shell',
@@ -704,8 +765,22 @@ export async function executeNativeTool(
           recovery: { safeToRetry: true, sideEffects: 'none' },
         });
       }
+      if (bindManifest) {
+        const postApprovalManifestHash = computePackageManifestHash(ctx.worktreeRoot);
+        if (postApprovalManifestHash !== approvedManifestHash) {
+          throw new ToolPolicyError({
+            code: 'BW_TOCTOU_MANIFEST_MUTATED',
+            what: 'package.json or package-lock.json changed between command approval and execution.',
+            fix: 'Re-inspect package manifests and request fresh operator approval before running package scripts.',
+            recovery: { safeToRetry: false, sideEffects: 'none' },
+          });
+        }
+      }
       const shellStart = Date.now();
       const res = await execContainedShell(ctx.worktreeRoot, command, timeoutMs, ctx.signal);
+      const treeSha256 = await execBoundedReadGit(ctx.worktreeRoot, ['write-tree'], 256)
+        .then((r) => r.text.trim() || null)
+        .catch(() => null);
       await appendExecAuditEntry(ctx.auditProjectRoot ?? ctx.bus.projectRoot, {
         agentId: ctx.agentId,
         taskId: ctx.taskId ?? null,
@@ -716,6 +791,11 @@ export async function executeNativeTool(
         exitCode: res.exitCode,
         durationMs: Date.now() - shellStart,
         timedOut: res.timedOut,
+        treeSha256,
+        stdoutSha256: computeTextSha256(res.stdout),
+        stderrSha256: computeTextSha256(res.stderr),
+        approvalDecisionId: outcome.requestId,
+        resolvedCommandPath: res.resolvedPath ?? null,
       }).catch(() => undefined);
       return JSON.stringify(res);
     }

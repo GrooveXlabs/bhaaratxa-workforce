@@ -185,14 +185,20 @@ describe('v0.3 Security, Containment, Per-Repo Trust & Provenance Gates', () => 
       { command: 'node --version' },
       { agentId: 'kabir', worktreeRoot: repo, bus, approvalGate: gate },
     );
-    expect(out).toMatch(/Exit 0|v\d+\./);
+    const parsedNode = JSON.parse(out) as { exitCode: number; stdout: string; timedOut: boolean };
+    expect(parsedNode.exitCode).toBe(0);
+    expect(parsedNode.timedOut).toBe(false);
+    expect(parsedNode.stdout.trim()).toMatch(/^v\d+\.\d+/);
 
     const npmOut = await executeNativeTool(
       'run_shell',
       { command: 'npm --version' },
       { agentId: 'kabir', worktreeRoot: repo, bus, approvalGate: gate },
     );
-    expect(npmOut).toMatch(/Exit 0|\d+\.\d+/);
+    const parsedNpm = JSON.parse(npmOut) as { exitCode: number; stdout: string; timedOut: boolean };
+    expect(parsedNpm.exitCode).toBe(0);
+    expect(parsedNpm.timedOut).toBe(false);
+    expect(parsedNpm.stdout.trim()).toMatch(/\d+\.\d+/);
 
     // Passing shell operators cleanly refuses fail-closed via BW_SHELL_OPERATORS_BLOCKED
     await expect(

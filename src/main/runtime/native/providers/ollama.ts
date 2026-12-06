@@ -74,6 +74,7 @@ export class OllamaProviderAdapter implements ProviderAdapter {
 
     const response = await this.fetchFn(url, {
       method: 'POST',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       signal,
