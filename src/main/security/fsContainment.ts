@@ -50,9 +50,30 @@ function assertLexicalPathSafe(candidatePath: string): void {
   if (candidatePath.startsWith('\\\\') || candidatePath.startsWith('//')) {
     throw new FsContainmentError('UNC_PATH', candidatePath, 'UNC and extended Windows device paths are forbidden.');
   }
+  if (/^[a-zA-Z]:/.test(candidatePath)) {
+    throw new FsContainmentError(
+      'PATH_TRAVERSAL',
+      candidatePath,
+      'Drive-letter and drive-relative paths are forbidden at the containment boundary.',
+    );
+  }
 
   const segments = candidatePath.split(/[\\/]+/).filter((seg) => seg.length > 0);
   for (const segment of segments) {
+    if (segment.includes(':')) {
+      throw new FsContainmentError(
+        'INVALID_PATH',
+        candidatePath,
+        `NTFS alternate data stream or colon syntax rejected in segment "${segment}".`,
+      );
+    }
+    if (segment !== '.' && segment !== '..' && /[.\s]+$/.test(segment)) {
+      throw new FsContainmentError(
+        'INVALID_PATH',
+        candidatePath,
+        `Path segment "${segment}" ends with trailing dot or whitespace.`,
+      );
+    }
     const cleaned = segment.replace(/[.\s]+$/g, '');
     if (WIN32_RESERVED_SEGMENT_RE.test(segment) || WIN32_RESERVED_SEGMENT_RE.test(cleaned)) {
       throw new FsContainmentError(

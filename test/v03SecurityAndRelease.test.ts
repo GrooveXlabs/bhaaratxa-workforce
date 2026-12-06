@@ -237,6 +237,7 @@ describe('v0.3 Security, Containment, Per-Repo Trust & Provenance Gates', () => 
 
     const cliViteConfig = fs.readFileSync(path.join(rootDir, 'vite.cli.config.ts'), 'utf8');
     expect(cliViteConfig).toContain("SPDX-License-Identifier: Apache-2.0");
+    expect(cliViteConfig).toContain("emit-cli-package-json");
     expect(cliViteConfig).not.toContain("'zod'");
     expect(cliViteConfig).not.toContain("'@noble/ed25519'");
 

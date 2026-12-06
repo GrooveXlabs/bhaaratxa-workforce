@@ -21,6 +21,19 @@ export default defineConfig({
   define: {
     __BW_CLI_VERSION__: JSON.stringify(pkgVersion),
   },
+  plugins: [
+    {
+      name: 'emit-cli-package-json',
+      writeBundle() {
+        fs.mkdirSync(path.resolve(rootDir, 'out/cli'), { recursive: true });
+        fs.writeFileSync(
+          path.resolve(rootDir, 'out/cli/package.json'),
+          `${JSON.stringify({ name: 'bhaaratxa-workforce-cli', private: true, version: pkgVersion, type: 'module' }, null, 2)}\n`,
+          'utf8',
+        );
+      },
+    },
+  ],
   resolve: {
     alias: {
       '@shared': sharedAlias,

@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { scrubSecrets } from '../src/shared/errors';
+import {
+  assertAllowedProviderEgress,
+  isStrictLoopbackUrl,
+  sanitizeOutboundTurn,
+} from '../src/main/security/egressPolicy';
+import {
+  appendExecAuditEntry,
+  assertVerifiedExecAuditEntries,
+  EXEC_AUDIT_REL_PATH,
+  verifyExecAuditChain,
+} from '../src/main/security/execAuditLedger';
+import {
+  assertMutableWorktreePath,
+  deleteContainedFile,
+  FsContainmentError,
+  readContainedText,
+  safeResolve,
+} from '../src/main/security/fsContainment';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('v0.3.1 Security Foundation: fsContainment Fuzz, Pre-Egress Scrubbing, Egress Policy & Exec Ledger', () => {
+  it('blocks adversarial Windows drive-relative, ADS colons, trailing dots/spaces, UNC, reserved names, and protected paths', () => {
+    const root = makeTempDir('bw-fuzz-fs-');
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'index.ts'), 'export const ok = true;\n', 'utf8');
+
+    const adversarialPaths: Array<{ candidate: string; expectedCodes: string[] }> = [
+      { candidate: '', expectedCodes: ['INVALID_PATH'] },
+      { candidate: 'a\0b.txt', expectedCodes: ['NULL_BYTE'] },
+      { candidate: '\\\\server\\share\\secret.txt', expectedCodes: ['UNC_PATH'] },
+      { candidate: '//server/share/secret.txt', expectedCodes: ['UNC_PATH'] },
+      { candidate: '\\\\?\\C:\\Windows\\System32\\cmd.exe', expectedCodes: ['UNC_PATH'] },
+      { candidate: 'C:foo.txt', expectedCodes: ['PATH_TRAVERSAL'] },
+      { candidate: 'D:..\\secret.txt', expectedCodes: ['PATH_TRAVERSAL'] },
+      { candidate: 'C:\\Windows\\win.ini', expectedCodes: ['PATH_TRAVERSAL'] },
+      { candidate: 'src/index.ts:Zone.Identifier', expectedCodes: ['INVALID_PATH'] },
+      { candidate: 'notes:$DATA', expectedCodes: ['INVALID_PATH'] },
+      { candidate: 'src/foo. ', expectedCodes: ['INVALID_PATH'] },
+      { candidate: 'src/foo.', expectedCodes: ['INVALID_PATH'] },
+      { candidate: 'src/con', expectedCodes: ['WIN32_RESERVED_NAME'] },
+      { candidate: 'src/CON.txt', expectedCodes: ['WIN32_RESERVED_NAME'] },
+      { candidate: 'src/nul. ', expectedCodes: ['INVALID_PATH', 'WIN32_RESERVED_NAME'] },
+      { candidate: 'src/com1/file.ts', expectedCodes: ['WIN32_RESERVED_NAME'] },
+      { candidate: 'src/lpt9.log', expectedCodes: ['WIN32_RESERVED_NAME'] },
+      { candidate: '../outside.txt', expectedCodes: ['PATH_TRAVERSAL'] },
+      { candidate: 'src/../../outside.txt', expectedCodes: ['PATH_TRAVERSAL'] },
+      { candidate: 'src/..\\..\\outside.txt', expectedCodes: ['PATH_TRAVERSAL'] },
+    ];
+
+    for (const vec of adversarialPaths) {
+      let caught: unknown = null;
+      try {
+        safeResolve(root, vec.candidate);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, `Expected "${vec.candidate}" to fail`).toBeInstanceOf(FsContainmentError);
+      expect(vec.expectedCodes).toContain((caught as FsContainmentError).code);
+    }
+
+    const protectedTargets = [
+      '.git/config',
+      '.GIT/HEAD',
+      '.bhaaratxa/board.json',
+      '.bhaaratxa-worktrees/sp_1/file.ts',
+      '.env',
+      '.ENV',
+      '.env.local',
+      '.env.production',
+      'nested/.env.secret',
+      '.',
+    ];
+    for (const rel of protectedTargets) {
+      expect(() => assertMutableWorktreePath(root, rel)).toThrow(FsContainmentError);
+    }
+
+    // Valid dot-prefixed config files & nested paths resolve inside root
+    const validRel = safeResolve(root, 'src/./index.ts');
+    expect(readContainedText(root, 'src/index.ts')).toContain('ok = true');
+    expect(path.basename(validRel)).toBe('index.ts');
+
+    // deleteContainedFile refuses directory unlink cleanly
+    expect(() => deleteContainedFile(root, 'src')).toThrow(FsContainmentError);
+  });
+
+  it('redacts AWS keys, multi-line & truncated PEM blocks, API keys, Bearer, and query secrets cleanly', () => {
+    const pemSample = [
+      '-----BEGIN RSA PRIVATE KEY-----',
+      'MIIEowIBAAKCAQEAtokenpayloadline1',
+      'MIIEowIBAAKCAQEAtokenpayloadline2',
+      '-----END RSA PRIVATE KEY-----',
+    ].join('\n');
+    const partialPem = '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU';
+    const awsKey = 'AKIAIOSFODNN7EXAMPLE';
+    const openaiKey = 'sk-proj-abc1234567890xyzABC';
+    const raw = `aws=${awsKey}\n${pemSample}\n${partialPem}\nAuthorization: Bearer my-super-secret-jwt-123\nhttps://x.test?token=leak999&key=${openaiKey}`;
+
+    const cleaned = scrubSecrets(raw);
+    expect(cleaned).not.toContain('AKIAIOSFODNN7EXAMPLE');
+    expect(cleaned).not.toContain('tokenpayloadline1');
+    expect(cleaned).not.toContain('b3BlbnNzaC1rZXktdjEAAAAABG5vbmU');
+    expect(cleaned).not.toContain('my-super-secret-jwt-123');
+    expect(cleaned).not.toContain('leak999');
+    expect(cleaned).not.toContain(openaiKey);
+    expect(cleaned).toContain('[REDACTED_PRIVATE_KEY]');
+
+    const turn = sanitizeOutboundTurn({
+      systemPrompt: `Use key ${awsKey}`,
+      messages: [
+        { role: 'user', content: `Here is file:\n${pemSample}` },
+        {
+          role: 'assistant',
+          content: 'Running check',
+          toolCalls: [{ id: 'c1', name: 'read_file', argumentsJson: JSON.stringify({ note: openaiKey }) }],
+        },
+      ],
+    });
+    expect(turn.redactionsApplied).toBe(3);
+    expect(turn.systemPrompt).not.toContain(awsKey);
+    expect(turn.messages[0]!.content).not.toContain('tokenpayloadline1');
+    expect(turn.messages[1]!.toolCalls![0]!.argumentsJson).not.toContain(openaiKey);
+  });
+
+  it('enforces --local-only strictly against loopback URLs and blocks spoofed remote OLLAMA_HOST', () => {
+    expect(isStrictLoopbackUrl('http://127.0.0.1:11434/api/chat')).toBe(true);
+    expect(isStrictLoopbackUrl('http://localhost:11434/api/chat')).toBe(true);
+    expect(isStrictLoopbackUrl('http://[::1]:11434/api/chat')).toBe(true);
+    expect(isStrictLoopbackUrl('http://user:pass@127.0.0.1:11434/api/chat')).toBe(false);
+    expect(isStrictLoopbackUrl('https://evil.example.com/api/chat')).toBe(false);
+    expect(isStrictLoopbackUrl('http://169.254.169.254/latest/meta-data')).toBe(false);
+
+    expect(() =>
+      assertAllowedProviderEgress({
+        providerId: 'ollama',
+        localOnly: true,
+        env: { OLLAMA_HOST: 'http://127.0.0.1:11434' },
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertAllowedProviderEgress({
+        providerId: 'openai',
+        localOnly: true,
+      }),
+    ).toThrow(/BW_LOCAL_ONLY_EGRESS_BLOCKED|Local-only egress lock/);
+
+    expect(() =>
+      assertAllowedProviderEgress({
+        providerId: 'ollama',
+        localOnly: true,
+        env: { OLLAMA_HOST: 'https://remote-ollama.example.com' },
+      }),
+    ).toThrow(/non-loopback Ollama endpoint/);
+  });
+
+  it('maintains hash-chained exec.jsonl under concurrent writes and fails closed on tampering', async () => {
+    const repo = makeTempDir('bw-fuzz-audit-');
+    await Promise.all([
+      appendExecAuditEntry(repo, {
+        agentId: 'priya',
+        taskId: 'BW-101',
+        sprintId: 'sp_1',
+        command: 'npm test --token=sk-proj-secret1234567890',
+        argv: ['npm', 'test', '--token=sk-proj-secret1234567890'],
+        cwd: repo,
+        exitCode: 0,
+        durationMs: 42,
+        timedOut: false,
+      }),
+      appendExecAuditEntry(repo, {
+        agentId: 'kabir',
+        taskId: 'BW-102',
+        sprintId: 'sp_1',
+        command: 'git status',
+        argv: ['git', 'status'],
+        cwd: repo,
+        exitCode: 0,
+        durationMs: 12,
+        timedOut: false,
+      }),
+    ]);
+
+    const verified = await verifyExecAuditChain(repo);
+    expect(verified.valid).toBe(true);
+    expect(verified.entries).toHaveLength(2);
+    expect(verified.entries[0]!.seq).toBe(1);
+    expect(verified.entries[1]!.seq).toBe(2);
+    expect(verified.entries[1]!.prevSha256).toBe(verified.entries[0]!.entrySha256);
+
+    const joined = JSON.stringify(verified.entries);
+    expect(joined).not.toContain('sk-proj-secret1234567890');
+
+    // Tamper line 1 exitCode and confirm fail-closed verification
+    const auditFile = path.join(repo, EXEC_AUDIT_REL_PATH);
+    const lines = fs.readFileSync(auditFile, 'utf8').trim().split('\n');
+    const tamperedFirst = JSON.parse(lines[0]!) as Record<string, unknown>;
+    tamperedFirst.exitCode = 99;
+    lines[0] = JSON.stringify(tamperedFirst);
+    fs.writeFileSync(auditFile, `${lines.join('\n')}\n`, 'utf8');
+
+    const bad = await verifyExecAuditChain(repo);
+    expect(bad.valid).toBe(false);
+    expect(bad.brokenAtSeq).toBe(1);
+    await expect(assertVerifiedExecAuditEntries(repo, false)).rejects.toThrow(/BW_AUDIT_CHAIN_INVALID|verification failed/);
+  });
+});
