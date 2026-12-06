@@ -84,6 +84,8 @@ export const DispatchTaskInputSchema = z.object({
   provider: z.enum(['gemini', 'openai', 'anthropic', 'openrouter', 'groq', 'airouter', 'ollama']).optional(),
   model: z.string().trim().min(1).max(128).optional(),
   promptOverride: z.string().min(1).max(8192).optional(),
+  localOnly: z.boolean().optional(),
+  dryRun: z.boolean().optional(),
 });
 export type DispatchTaskInput = z.infer<typeof DispatchTaskInputSchema>;
 
@@ -96,6 +98,8 @@ export const DispatchSprintGoalInputSchema = z.object({
   maxConcurrentAgents: z.number().int().min(1).max(8).optional(),
   maxTurns: z.number().int().min(1).max(200).optional(),
   noBudget: z.boolean().optional(),
+  localOnly: z.boolean().optional(),
+  dryRun: z.boolean().optional(),
 });
 export type DispatchSprintGoalInput = z.infer<typeof DispatchSprintGoalInputSchema>;
 

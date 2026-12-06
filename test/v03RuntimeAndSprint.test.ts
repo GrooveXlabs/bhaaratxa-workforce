@@ -507,4 +507,78 @@ describe('v0.3 Runtime, Concurrency, Stacking, Budgets & Adapter Resilience', ()
     expect('maxAgents' in licCheck.capabilities).toBe(false);
     expect(licCheck.capabilities.otlpTelemetryExport).toBe(false);
   }, 15_000);
+
+  it('enforces --local-only egress boundaries and --dry-run zero-mutation semantics in UnifiedAgentRuntime', async () => {
+    const repo = initRepo('bw-v031-guard-');
+    const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bw-cfg-v031-'));
+    tempDirs.push(repo, cfgDir);
+
+    const bus = new WorkspaceBus(repo, { committerOptions: { coalesceMs: 10, maxWaitMs: 30 } });
+    buses.push(bus);
+    await bus.init();
+
+    let toolCallsExecuted = 0;
+    const dryRunAdapter: ProviderAdapter = {
+      id: 'ollama',
+      async *streamTurn(req: ProviderTurnRequest) {
+        if (req.messages.length === 1) {
+          toolCallsExecuted += 1;
+          yield {
+            toolCalls: [
+              {
+                id: 'tc-dry-1',
+                name: 'write_file',
+                argumentsJson: JSON.stringify({ path: 'should-not-exist.txt', content: 'mutated' }),
+              },
+              {
+                id: 'tc-dry-2',
+                name: 'run_shell',
+                argumentsJson: JSON.stringify({ command: 'node -e "console.log(1)"' }),
+              },
+            ],
+            finishReason: 'tool_calls',
+          };
+          return;
+        }
+        yield { textDelta: 'Dry-run proposal complete.', finishReason: 'stop' };
+      },
+    };
+
+    const rt = new UnifiedAgentRuntime({
+      bus,
+      configDir: cfgDir,
+      hookPort: 0,
+      resolveApiKey: (p) => (p === 'airouter' ? 'sk-cloud-key' : null),
+      adapters: new Map([['ollama' as ProviderId, dryRunAdapter]]),
+    });
+    runtimes.push(rt);
+    await rt.start();
+
+    await expect(
+      rt.dispatchSprintGoal({
+        goal: 'Attempt cloud call in strict local-only mode',
+        provider: 'airouter',
+        localOnly: true,
+      }),
+    ).rejects.toMatchObject({ code: 'BW_LOCAL_ONLY_EGRESS_BLOCKED' });
+
+    const boardAfterBlock = await bus.loadBoard();
+    expect(boardAfterBlock.tasks).toHaveLength(0);
+
+    const sprintRes = await rt.dispatchSprintGoal({
+      goal: 'Propose change in strict local-only dry-run mode',
+      localOnly: true,
+      dryRun: true,
+    });
+    expect(sprintRes.status).toBe('dispatched');
+
+    await expect.poll(async () => {
+      const b = await bus.loadBoard();
+      return b.tasks.find((t) => t.id === sprintRes.rootTaskId)?.column;
+    }, { timeout: 15_000 }).toBe('review');
+
+    expect(toolCallsExecuted).toBe(1);
+    expect(fs.existsSync(path.join(repo, 'should-not-exist.txt'))).toBe(false);
+    expect(fs.existsSync(path.join(sprintRes.dispatched.worktreePath, 'should-not-exist.txt'))).toBe(false);
+  }, 20_000);
 });

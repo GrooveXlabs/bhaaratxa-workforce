@@ -54,6 +54,7 @@ import {
   type WorktreeFinalizeResult,
 } from '../bus/worktreeManager';
 import type { KeyVault } from '../security/keyVault';
+import { assertAllowedProviderEgress } from '../security/egressPolicy';
 import { canonicalizeRepoPath, OsConfigStore } from '../security/osConfig';
 import { resolveAgyBinary, runSystemPreflight } from '../system/preflight';
 import { ApprovalGate } from './approvalGate';
@@ -224,6 +225,7 @@ export class UnifiedAgentRuntime {
   private readonly sprintLedgers = new Map<string, SprintBudgetLedger>();
   private readonly sprintMaxConcurrent = new Map<string, number>();
   private readonly sprintMaxTurns = new Map<string, number>();
+  private readonly sprintRunOptions = new Map<string, { localOnly?: boolean; dryRun?: boolean }>();
   private readonly agyConversations = new Map<string, string>();
   private readonly activeRunPromises = new Set<Promise<void>>();
   private readonly swarmHopsByTask = new Map<string, number>();
@@ -643,8 +645,34 @@ export class UnifiedAgentRuntime {
         throw new Error(`Agent "${agent.displayName}" is in demo_scripted mode. Hire a BYOK API or OpenCode CLI employee to run live tasks.`);
       }
 
-      const effectiveProvider: ProviderId = input.provider ?? agent.provider ?? 'gemini';
-      if (agent.executionMode === 'native_byok' || input.provider !== undefined) {
+      const sprintOpts = task.sprintId ? this.sprintRunOptions.get(task.sprintId) : undefined;
+      const effectiveLocalOnly = Boolean(input.localOnly ?? sprintOpts?.localOnly);
+      const effectiveDryRun = Boolean(input.dryRun ?? sprintOpts?.dryRun);
+      const effectiveProvider: ProviderId = input.provider ?? (effectiveLocalOnly ? 'ollama' : agent.provider) ?? 'gemini';
+      const runsNative = agent.executionMode === 'native_byok' || input.provider !== undefined || effectiveLocalOnly;
+
+      if (effectiveLocalOnly) {
+        if (!runsNative) {
+          throw new BhaaratxaError({
+            code: 'BW_LOCAL_ONLY_EGRESS_BLOCKED',
+            what: `--local-only cannot launch external CLI runtime "${agent.executionMode}".`,
+            fix: 'Run in Mode A with --provider ollama on loopback 127.0.0.1 / ::1.',
+            recovery: { safeToRetry: true, sideEffects: 'none' },
+          });
+        }
+        assertAllowedProviderEgress({ providerId: effectiveProvider, localOnly: true });
+      }
+
+      if (effectiveDryRun && !runsNative) {
+        throw new BhaaratxaError({
+          code: 'BW_DRY_RUN_NATIVE_ONLY',
+          what: `--dry-run requires Mode A native tool execution; external CLI runtime "${agent.executionMode}" cannot be intercepted safely.`,
+          fix: 'Specify a native BYOK provider (e.g. --provider airouter or --provider ollama) with --dry-run.',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
+      }
+
+      if (runsNative) {
         if (effectiveProvider !== 'ollama') {
           const hasVaultKey = this.keyVault ? await this.keyVault.hasProviderKey(effectiveProvider) : false;
           const hasFallbackKey =
@@ -703,7 +731,7 @@ export class UnifiedAgentRuntime {
       const maxTurns = startedTask.sprintId ? this.sprintMaxTurns.get(startedTask.sprintId) : undefined;
       const isLeadAgent = Boolean(findRoleTemplate(agent.roleId)?.isOrchestrator);
 
-      if (agent.executionMode === 'native_byok' || input.provider !== undefined) {
+      if (runsNative) {
         const model = input.model?.trim() || agent.model || DEFAULT_MODEL_BY_PROVIDER[effectiveProvider];
         const { systemPrompt, initialPrompt } = buildRolePrompts(
           agent,
@@ -717,6 +745,7 @@ export class UnifiedAgentRuntime {
         const bgPromise = this.runDispatchedNativeTask({
           agent,
           taskId,
+          sprintId: startedTask.sprintId,
           providerId: effectiveProvider,
           model,
           worktreeOwnerId,
@@ -726,6 +755,8 @@ export class UnifiedAgentRuntime {
           isLeadAgent,
           budgetLedger: sprintBudgetLedger,
           maxTurns,
+          localOnly: effectiveLocalOnly,
+          dryRun: effectiveDryRun,
           baseBranch: this.taskBaseBranches.get(taskId) ?? 'main',
         });
         this.activeRunPromises.add(bgPromise);
@@ -948,21 +979,28 @@ export class UnifiedAgentRuntime {
       });
     }
 
+    const effectiveLocalOnly = Boolean(parsed.localOnly);
+    const effectiveDryRun = Boolean(parsed.dryRun);
+    const effectiveSprintProvider = effectiveLocalOnly ? (parsed.provider ?? 'ollama') : parsed.provider;
+    if (effectiveLocalOnly) {
+      assertAllowedProviderEgress({ providerId: effectiveSprintProvider ?? 'ollama', localOnly: true });
+    }
+
     const existingRoster = await this.bus.loadRoster();
     const existingRunnable = existingRoster.agents.filter((a) => a.executionMode !== 'demo_scripted');
-    const detectedByok = await this.detectAvailableByokProvider(parsed.provider);
+    const detectedByok = await this.detectAvailableByokProvider(effectiveSprintProvider);
     const agyAvailable = existingRunnable.some((a) => a.executionMode === 'agy_cli' || a.executionMode === 'opencode_pty')
       ? true
       : Boolean(await this.detectAgyBinaryFn().catch(() => null));
 
     if (
-      (parsed.provider && !detectedByok) ||
-      (existingRunnable.length === 0 && !detectedByok && !agyAvailable)
+      (effectiveSprintProvider && !detectedByok) ||
+      (!effectiveLocalOnly && existingRunnable.length === 0 && !detectedByok && !agyAvailable)
     ) {
       throw new BhaaratxaError({
         code: 'BW_NO_PROVIDER_OR_RUNTIME',
-        what: parsed.provider
-          ? `No API key or credentials found for provider "${parsed.provider}".`
+        what: effectiveSprintProvider
+          ? `No API key or credentials found for provider "${effectiveSprintProvider}".`
           : 'No AI provider key (AiRouter/Gemini/OpenAI/Anthropic/OpenRouter/Groq) or CLI runtime is configured.',
         fix: 'Open "API Keys & Settings" to configure a BYOK key or set AIROUTER_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY.',
         docsAnchor: 'bw_no_provider_or_runtime',
@@ -970,7 +1008,16 @@ export class UnifiedAgentRuntime {
       });
     }
 
-    const runnable = await this.provisionSprintRoster(parsed.provider, parsed.model);
+    if (effectiveDryRun && !detectedByok) {
+      throw new BhaaratxaError({
+        code: 'BW_DRY_RUN_NATIVE_ONLY',
+        what: '--dry-run sprint mode requires a Mode A native BYOK/Ollama provider.',
+        fix: 'Configure a BYOK key or pass --provider ollama alongside --dry-run.',
+        recovery: { safeToRetry: true, sideEffects: 'none' },
+      });
+    }
+
+    const runnable = await this.provisionSprintRoster(effectiveSprintProvider, parsed.model);
     if (runnable.length === 0) {
       throw new BhaaratxaError({
         code: 'BW_NO_PROVIDER_OR_RUNTIME',
@@ -1003,6 +1050,9 @@ export class UnifiedAgentRuntime {
     this.sprintMaxConcurrent.set(sprintId, maxConcurrent);
     if (parsed.maxTurns !== undefined) {
       this.sprintMaxTurns.set(sprintId, parsed.maxTurns);
+    }
+    if (effectiveLocalOnly || effectiveDryRun) {
+      this.sprintRunOptions.set(sprintId, { localOnly: effectiveLocalOnly, dryRun: effectiveDryRun });
     }
 
     await this.setAutoSwarmEnabled(true);
@@ -1041,8 +1091,10 @@ export class UnifiedAgentRuntime {
       dispatched = await this.dispatchTask({
         taskId: rootTask.id,
         agentId: leadAgent.agentId,
-        ...(parsed.provider ? { provider: parsed.provider } : {}),
+        ...(effectiveSprintProvider ? { provider: effectiveSprintProvider } : {}),
         ...(parsed.model ? { model: parsed.model } : {}),
+        ...(effectiveLocalOnly ? { localOnly: true } : {}),
+        ...(effectiveDryRun ? { dryRun: true } : {}),
         promptOverride: orchestrationPrompt,
       });
     } finally {
@@ -1445,6 +1497,7 @@ export class UnifiedAgentRuntime {
     baseBranch: string;
     completed: boolean;
     haltedByBreaker: boolean;
+    dryRun?: boolean;
   }): Promise<void> {
     const finalize = await this.worktrees
       .finalizeWorktree(params.worktreeOwnerId, params.taskId, params.baseBranch)
@@ -1463,7 +1516,7 @@ export class UnifiedAgentRuntime {
     let nextColumn: BoardTask['column'] = params.completed && !params.haltedByBreaker ? 'review' : 'blocked';
     let nextDescription = cur.description;
 
-    if (nextColumn === 'review' && cur.sprintId && cur.worktreeBranch) {
+    if (nextColumn === 'review' && cur.sprintId && cur.worktreeBranch && !params.dryRun) {
       const sprintMerge = await this.worktrees
         .mergeSubtaskIntoSprint(params.worktreeOwnerId, params.taskId, cur.sprintId, params.baseBranch)
         .catch((err) => ({
@@ -1499,6 +1552,7 @@ export class UnifiedAgentRuntime {
   private async runDispatchedNativeTask(params: {
     agent: AgentRosterEntry;
     taskId: string;
+    sprintId?: string;
     providerId: ProviderId;
     model: string;
     worktreeOwnerId: string;
@@ -1508,6 +1562,8 @@ export class UnifiedAgentRuntime {
     isLeadAgent?: boolean;
     budgetLedger?: SprintBudgetLedger;
     maxTurns?: number;
+    localOnly?: boolean;
+    dryRun?: boolean;
     baseBranch: string;
   }): Promise<void> {
     const controller = new AbortController();
@@ -1517,6 +1573,7 @@ export class UnifiedAgentRuntime {
       const run = await this.nativeRunner.runTask(params.providerId, {
         agentId: params.agent.agentId,
         taskId: params.taskId,
+        sprintId: params.sprintId,
         worktreeRoot: params.worktreePath,
         model: params.model,
         systemPrompt: params.systemPrompt,
@@ -1524,6 +1581,8 @@ export class UnifiedAgentRuntime {
         isLeadAgent: params.isLeadAgent,
         budgetLedger: params.budgetLedger,
         maxTurns: params.maxTurns,
+        localOnly: params.localOnly,
+        dryRun: params.dryRun,
         signal: controller.signal,
       });
 
@@ -1534,6 +1593,7 @@ export class UnifiedAgentRuntime {
         baseBranch: params.baseBranch,
         completed: run.completed,
         haltedByBreaker: run.haltedByBreaker,
+        dryRun: params.dryRun,
       });
     } catch (err) {
       this.releaseActiveRunSlots(params.agent.agentId, params.taskId);
@@ -2064,11 +2124,14 @@ export class UnifiedAgentRuntime {
       `Work inside the bound task worktree, execute required edits/reviews/tests cleanly, and notify teammates or update memory as needed.`,
     ].join('\n\n');
 
+    const mailSprintOpts = task.sprintId ? this.sprintRunOptions.get(task.sprintId) : undefined;
     try {
       await this.dispatchTask({
         taskId: mail.taskId,
         agentId: recipient.agentId,
         promptOverride: mailPrompt,
+        ...(mailSprintOpts?.localOnly ? { localOnly: true, provider: 'ollama' as const } : {}),
+        ...(mailSprintOpts?.dryRun ? { dryRun: true } : {}),
       });
       await this.bus.markInboxMailConsumed(recipient.agentId, filename).catch(() => undefined);
     } catch {
@@ -2143,7 +2206,13 @@ export class UnifiedAgentRuntime {
         trigger: isDependencyChain ? 'dependency_unblocked' : 'sprint_parallel',
       });
 
-      await this.dispatchTask({ taskId: task.id, agentId: assignee.agentId }).catch(() => undefined);
+      const subtaskOpts = task.sprintId ? this.sprintRunOptions.get(task.sprintId) : undefined;
+      await this.dispatchTask({
+        taskId: task.id,
+        agentId: assignee.agentId,
+        ...(subtaskOpts?.localOnly ? { localOnly: true, provider: 'ollama' as const } : {}),
+        ...(subtaskOpts?.dryRun ? { dryRun: true } : {}),
+      }).catch(() => undefined);
     }
   }
 

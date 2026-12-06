@@ -24,18 +24,25 @@ import {
   probeGitWorkspace,
   WorktreeManager,
 } from '../main/bus/worktreeManager';
-import { ApprovalGate } from '../main/runtime/approvalGate';
+import { ApprovalGate, tokenizeCommandArgv } from '../main/runtime/approvalGate';
 import {
   NativeApiRunner,
   PROVIDER_ENV_KEY_NAMES,
   resolveProviderApiKeyFromEnv,
 } from '../main/runtime/native/nativeApiRunner';
+import { execContainedShell } from '../main/runtime/native/toolExecutor';
 import type { ProviderAdapter, ProviderMessage } from '../main/runtime/native/providers/types';
 import {
   buildDefaultAdapters,
   DEFAULT_MODEL_BY_PROVIDER,
   UnifiedAgentRuntime,
 } from '../main/runtime/unifiedRuntime';
+import { assertAllowedProviderEgress, sanitizeOutboundTurn } from '../main/security/egressPolicy';
+import {
+  appendExecAuditEntry,
+  assertVerifiedExecAuditEntries,
+  verifyExecAuditChain,
+} from '../main/security/execAuditLedger';
 import { OsConfigStore } from '../main/security/osConfig';
 import { runSystemPreflight } from '../main/system/preflight';
 import { validateWorkspaceDirectory } from '../main/workspaceController';
@@ -90,6 +97,10 @@ const BOOLEAN_FLAGS = new Set([
   'accept-execution-consent',
   'no-budget',
   'with-board',
+  'local-only',
+  'dry-run',
+  'verify',
+  'force',
 ]);
 
 const VALUE_FLAGS = new Set([
@@ -119,6 +130,7 @@ const VALUE_FLAGS = new Set([
   'reply',
   'question-id',
   'config-dir',
+  'task',
 ]);
 
 const ALL_KNOWN_FLAGS = new Set([...BOOLEAN_FLAGS, ...VALUE_FLAGS]);
@@ -238,12 +250,14 @@ const COMMAND_HELP_TEXT: Record<string, string> = {
     '  --max-tokens N                  Hard sprint token cap',
     '  --max-concurrent N              Max parallel sprint workers (default: 3)',
     '  --max-turns N                   Max turns per agent run',
+    '  --local-only                    Strict loopback lock (blocks remote providers & remote OLLAMA_HOST)',
+    '  --dry-run                       Propose-only mode: read/plan only, zero writes or shell execution',
     '  --timeout SEC                   Wait timeout in seconds (default: 600)',
     '  --on-question prompt|fail       Behavior when an agent asks a humanQuestion (default: prompt if TTY, fail otherwise)',
     '  -j, --json                      Emit machine-readable JSON sprint scorecard & error envelopes',
   ].join('\n'),
   chat: [
-    'Usage: bw chat [--repo DIR] [-p PROV] [-m MODEL] [--accept-execution-consent] [-y] [--allow-destructive]',
+    'Usage: bw chat [--repo DIR] [-p PROV] [-m MODEL] [--local-only] [--dry-run] [--accept-execution-consent] [-y] [--allow-destructive]',
     '',
     'Starts an interactive multi-turn coding REPL in an isolated bw/chat/<id> Git worktree (requires TTY).',
     '',
@@ -256,6 +270,18 @@ const COMMAND_HELP_TEXT: Record<string, string> = {
     '  /model <prov>/<model>           Switch provider/model mid-session',
     '  /exit                           Exit REPL cleanly (prompts if unmerged changes remain)',
   ].join('\n'),
+  audit: [
+    'Usage: bw audit [--repo DIR] [--task ID] [--verify] [--json]',
+    'Inspect and cryptographically verify .bhaaratxa/audit/exec.jsonl shell execution logs.',
+  ].join('\n'),
+  replay: [
+    'Usage: bw replay <seq|taskId> [--repo DIR] [--dry-run] [-y] [--force] [--json]',
+    'Re-run a previously audited command safely (shell:false) after verifying hash-chain integrity.',
+  ].join('\n'),
+  undo: [
+    'Usage: bw undo <sprintId|taskId> [--repo DIR] [--json]',
+    'Safely discard an unmerged sprint or task worktree/branch; blocks rollback of already-merged commits.',
+  ].join('\n'),
   consent: [
     'Usage: bw consent <accept|status|revoke> [--config-dir DIR] [--json]',
     'Manage persistent OS-level execution safety consent (~/.bhaaratxa/config.json).',
@@ -266,7 +292,7 @@ const COMMAND_HELP_TEXT: Record<string, string> = {
   ].join('\n'),
 };
 
-export function formatCliHelp(version = '0.3.0', subcommand?: string): string {
+export function formatCliHelp(version = '0.3.1', subcommand?: string): string {
   if (subcommand && COMMAND_HELP_TEXT[subcommand]) {
     return `${COMMAND_HELP_TEXT[subcommand]}\n`;
   }
@@ -286,16 +312,20 @@ export function formatCliHelp(version = '0.3.0', subcommand?: string): string {
     '  task add --id BW-101 --title "..."                Create a Kanban sprint task cleanly',
     '       [--desc "..."] [--assign AGENT] [--reviewer AGENT] [--priority P0|P1|P2] [--depends ID1,ID2]',
     '  sprint "<goal>" [-y] [--accept-execution-consent]  Run autonomous multi-agent sprint integrated onto bw/sprint/<id>',
-    '       [--provider P] [--model M] [--max-usd 5] [--max-concurrent 3] [--timeout 600] [--json]',
+    '       [--provider P] [--model M] [--local-only] [--dry-run] [--max-usd 5] [--max-concurrent 3] [--timeout 600] [--json]',
     '  chat [--repo DIR] [--provider P] [--model M]      Interactive multi-turn coding REPL in an isolated worktree',
+    '       [--local-only] [--dry-run]',
     '  run <taskId> [--agent ID] [--prompt "..."]        Dispatch a task in an isolated Git worktree and stream live output',
-    '       [-y | --approve-all] [--accept-execution-consent] [--timeout SEC]',
+    '       [--local-only] [--dry-run] [-y | --approve-all] [--accept-execution-consent] [--timeout SEC]',
     '  answer <taskId> --reply "..." [--question-id ID]  Resolve an open agent humanQuestion',
     '  diff <taskId|sprintId> [--repo DIR] [--json]      Inspect isolated task or sprint diff against base branch',
     '  merge <taskId|sprintId> [--target BRANCH]         Merge worktree/sprint changes (--no-ff) and mark Done',
     '  discard <taskId|sprintId> [--repo DIR]            Discard isolated worktree/sprint branch cleanly',
+    '  undo <sprintId|taskId> [--repo DIR] [--json]      Safely revert/discard unmerged sprint or task worktree',
+    '  audit [--repo DIR] [--task ID] [--verify] [--json] Verify SHA-256 chained shell audit ledger (.bhaaratxa/audit/exec.jsonl)',
+    '  replay <seq|taskId> [--repo DIR] [--dry-run] [-y] Replay an audited shell command safely after chain verification',
     '  ask <prompt...> [--provider PROV] [--model M]     Fast Mode A reasoning request via AiRouter / BYOK providers',
-    '       [--system "..."] [--with-board] [--repo DIR]',
+    '       [--system "..."] [--with-board] [--local-only] [--repo DIR]',
     '',
     'Providers (Mode A native HTTPS):',
     '  airouter (default deepseek/deepseek-v4-flash-0731), gemini, openai, anthropic, openrouter, groq, ollama',
@@ -757,6 +787,8 @@ async function handleRun(
   const promptOverride = getStringFlag(flags, 'prompt');
   const approveAll = getBoolFlag(flags, 'approve-all');
   const allowDestructive = getBoolFlag(flags, 'allow-destructive');
+  const localOnly = getBoolFlag(flags, 'local-only');
+  const dryRun = getBoolFlag(flags, 'dry-run');
   const timeoutSecRaw = Number(getStringFlag(flags, 'timeout') ?? '600');
   const timeoutMs = Number.isFinite(timeoutSecRaw) && timeoutSecRaw > 0 ? timeoutSecRaw * 1000 : 600_000;
   const repoDir = resolveRepoDir(flags, overrides.cwd ?? process.cwd());
@@ -808,6 +840,8 @@ async function handleRun(
         taskId,
         ...(agentId ? { agentId } : {}),
         ...(promptOverride ? { promptOverride } : {}),
+        ...(localOnly ? { localOnly: true } : {}),
+        ...(dryRun ? { dryRun: true } : {}),
       });
       io.stdout(
         `Dispatched ${dispatched.taskId} to @${dispatched.agentId} (${dispatched.mode}) in ${dispatched.branchName}\n`,
@@ -875,6 +909,8 @@ async function handleSprint(
   const maxTurns = maxTurnsRaw !== undefined ? Number(maxTurnsRaw) : undefined;
   const approveAll = getBoolFlag(flags, 'approve-all');
   const allowDestructive = getBoolFlag(flags, 'allow-destructive');
+  const localOnly = getBoolFlag(flags, 'local-only');
+  const dryRun = getBoolFlag(flags, 'dry-run');
   const onQuestion = (getStringFlag(flags, 'on-question') ?? 'prompt').toLowerCase();
   const timeoutSecRaw = Number(getStringFlag(flags, 'timeout') ?? '600');
   const timeoutMs = Number.isFinite(timeoutSecRaw) && timeoutSecRaw > 0 ? timeoutSecRaw * 1000 : 600_000;
@@ -920,6 +956,8 @@ async function handleSprint(
           ? { maxConcurrentAgents }
           : {}),
         ...(maxTurns !== undefined && Number.isFinite(maxTurns) ? { maxTurns } : {}),
+        ...(localOnly ? { localOnly: true } : {}),
+        ...(dryRun ? { dryRun: true } : {}),
       });
 
       const logsDir = path.join(repoDir, '.bhaaratxa', 'logs');
@@ -1082,6 +1120,8 @@ async function handleSprint(
         const scorecard = {
           sprintId: startedSprint.sprintId,
           branchName: sprintBranch,
+          dryRun,
+          localOnly,
           elapsedMs: Date.now() - startedAt,
           totalInputTokens,
           totalOutputTokens,
@@ -1169,7 +1209,12 @@ async function handleChat(
     });
   }
 
-  let currentProvider = ProviderIdSchema.parse(getStringFlag(flags, 'provider') ?? defaultProviderFromEnv(env));
+  const localOnly = getBoolFlag(flags, 'local-only');
+  const dryRun = getBoolFlag(flags, 'dry-run');
+  let currentProvider = ProviderIdSchema.parse(
+    getStringFlag(flags, 'provider') ?? (localOnly ? 'ollama' : defaultProviderFromEnv(env)),
+  );
+  assertAllowedProviderEgress({ providerId: currentProvider, localOnly, env });
   let currentModel = getStringFlag(flags, 'model') ?? DEFAULT_MODEL_BY_PROVIDER[currentProvider];
 
   return withCliRuntime(
@@ -1284,6 +1329,8 @@ async function handleChat(
             systemPrompt,
             initialPrompt: trimmed,
             priorMessages: history,
+            localOnly,
+            dryRun,
           });
           if (run.messages) {
             history = run.messages;
@@ -1381,6 +1428,270 @@ async function handleDiscard(positionals: string[], flags: Record<string, string
   });
 }
 
+async function handleAudit(
+  flags: Record<string, string | boolean>,
+  io: CliIo,
+  overrides: CliRuntimeOverrides,
+): Promise<number> {
+  const repoDir = resolveRepoDir(flags, overrides.cwd ?? process.cwd());
+  const taskFilterRaw = getStringFlag(flags, 'task');
+  const taskFilter = taskFilterRaw ? SafeEntityIdSchema.parse(taskFilterRaw) : undefined;
+  const jsonMode = getBoolFlag(flags, 'json');
+
+  const verification = await verifyExecAuditChain(repoDir);
+  const filteredEntries = taskFilter
+    ? verification.entries.filter((entry) => entry.taskId === taskFilter)
+    : verification.entries;
+
+  const payload = {
+    valid: verification.valid,
+    auditPath: verification.auditPath,
+    ...(verification.brokenAtSeq !== undefined ? { brokenAtSeq: verification.brokenAtSeq } : {}),
+    ...(verification.reason ? { reason: verification.reason } : {}),
+    count: filteredEntries.length,
+    entries: filteredEntries,
+  };
+
+  if (jsonMode) {
+    io.stdout(`${JSON.stringify(payload, null, 2)}\n`);
+  } else {
+    io.stdout(
+      `Audit Ledger: ${verification.auditPath}\nIntegrity:    ${verification.valid ? 'VALID' : `INVALID (seq=${verification.brokenAtSeq ?? 'unknown'}: ${verification.reason ?? 'chain error'})`}\nEntries:      ${filteredEntries.length}\n`,
+    );
+    for (const entry of filteredEntries) {
+      io.stdout(
+        `  #${entry.seq} [${entry.ts}] @${entry.agentId} task=${entry.taskId ?? '-'} exit=${entry.exitCode} ${entry.durationMs}ms :: ${entry.command}\n`,
+      );
+    }
+  }
+
+  return verification.valid ? 0 : 1;
+}
+
+function resolveContainedReplayCwd(repoDir: string, recordedCwd: string): string {
+  try {
+    const realRoot = fs.realpathSync(repoDir);
+    if (fs.existsSync(recordedCwd)) {
+      const realRecorded = fs.realpathSync(recordedCwd);
+      const rel = path.relative(realRoot, realRecorded);
+      if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+        return realRecorded;
+      }
+    }
+  } catch {
+    // Fallback cleanly to workspace root when original worktree directory was discarded.
+  }
+  return repoDir;
+}
+
+async function handleReplay(
+  positionals: string[],
+  flags: Record<string, string | boolean>,
+  io: CliIo,
+  overrides: CliRuntimeOverrides,
+): Promise<number> {
+  const rawTarget = (positionals[1] ?? getStringFlag(flags, 'id') ?? getStringFlag(flags, 'task') ?? '').trim();
+  if (!rawTarget) {
+    throw new BhaaratxaError({
+      code: 'BW_REPLAY_TARGET_REQUIRED',
+      what: 'Missing target <seq|taskId> for bw replay.',
+      fix: 'Run "bw audit" to list entries, then run "bw replay <seq|taskId>".',
+      recovery: { safeToRetry: true, sideEffects: 'none' },
+    });
+  }
+
+  const repoDir = resolveRepoDir(flags, overrides.cwd ?? process.cwd());
+  const dryRun = getBoolFlag(flags, 'dry-run');
+  const approveAll = getBoolFlag(flags, 'approve-all');
+  const force = getBoolFlag(flags, 'force');
+  const jsonMode = getBoolFlag(flags, 'json');
+
+  const verified = await assertVerifiedExecAuditEntries(repoDir, force);
+  const seqTarget = /^\d+$/.test(rawTarget) ? Number(rawTarget) : null;
+  const targets =
+    seqTarget !== null
+      ? verified.entries.filter((e) => e.seq === seqTarget)
+      : (() => {
+          const safeTaskId = SafeEntityIdSchema.parse(rawTarget);
+          return verified.entries.filter((e) => e.taskId === safeTaskId);
+        })();
+
+  if (targets.length === 0) {
+    throw new BhaaratxaError({
+      code: 'BW_AUDIT_ENTRY_NOT_FOUND',
+      what: `No audited command entry matched "${rawTarget}".`,
+      fix: 'Run "bw audit" to inspect recorded entries cleanly.',
+      recovery: { safeToRetry: true, sideEffects: 'none' },
+    });
+  }
+
+  if (dryRun) {
+    const plan = targets.map((entry) => ({
+      seq: entry.seq,
+      taskId: entry.taskId,
+      command: entry.command,
+      cwd: resolveContainedReplayCwd(repoDir, entry.cwd),
+      executed: false,
+      dryRun: true,
+    }));
+    if (jsonMode) {
+      io.stdout(`${JSON.stringify({ dryRun: true, entries: plan }, null, 2)}\n`);
+    } else {
+      for (const item of plan) {
+        io.stdout(`[dry-run] replay #${item.seq}: ${item.command} (cwd=${item.cwd})\n`);
+      }
+    }
+    return 0;
+  }
+
+  const results: Array<{ seq: number; command: string; exitCode: number; timedOut: boolean }> = [];
+  for (const entry of targets) {
+    const argv = tokenizeCommandArgv(entry.command);
+    if (!argv || argv.length === 0) {
+      throw new BhaaratxaError({
+        code: 'BW_SHELL_OPERATORS_BLOCKED',
+        what: `Audited command #${entry.seq} contains disallowed shell operators and cannot be replayed safely.`,
+        fix: 'Inspect .bhaaratxa/audit/exec.jsonl and execute clean argv commands manually.',
+        recovery: { safeToRetry: false, sideEffects: 'none' },
+      });
+    }
+
+    const replayCwd = resolveContainedReplayCwd(repoDir, entry.cwd);
+    if (!approveAll) {
+      const canPrompt = Boolean(io.isInteractive && (io.promptApproval || process.stdin.isTTY));
+      if (!canPrompt) {
+        throw new BhaaratxaError({
+          code: 'BW_APPROVAL_REQUIRED_NON_TTY',
+          what: `Replay approval required in non-interactive shell for #${entry.seq}: ${entry.command}`,
+          fix: 'Re-run interactively or pass "-y" (--approve-all) to confirm replay execution.',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
+      }
+      const allowed = io.promptApproval
+        ? await io.promptApproval('run_shell', `[replay #${entry.seq}] ${entry.command}`)
+        : await defaultPromptApproval('run_shell', `[replay #${entry.seq}] ${entry.command}`, io);
+      if (!allowed) {
+        throw new BhaaratxaError({
+          code: 'BW_REPLAY_REJECTED',
+          what: `Operator rejected replay of command #${entry.seq}.`,
+          fix: 'Approve interactively or run cleanly with explicit target seq.',
+          recovery: { safeToRetry: true, sideEffects: 'none' },
+        });
+      }
+    }
+
+    const startedAt = Date.now();
+    const res = await execContainedShell(replayCwd, entry.command, 60_000);
+    await appendExecAuditEntry(repoDir, {
+      agentId: 'operator-replay',
+      taskId: entry.taskId,
+      sprintId: entry.sprintId,
+      command: entry.command,
+      argv,
+      cwd: replayCwd,
+      exitCode: res.exitCode,
+      durationMs: Date.now() - startedAt,
+      timedOut: res.timedOut,
+    });
+
+    results.push({ seq: entry.seq, command: entry.command, exitCode: res.exitCode, timedOut: res.timedOut });
+    if (!jsonMode) {
+      io.stdout(`[replay #${entry.seq}] exit=${res.exitCode} :: ${entry.command}\n`);
+      if (res.stdout.trim()) io.stdout(`${scrubSecrets(res.stdout.trimEnd())}\n`);
+      if (res.stderr.trim()) io.stderr(`${scrubSecrets(res.stderr.trimEnd())}\n`);
+    }
+  }
+
+  if (jsonMode) {
+    io.stdout(`${JSON.stringify({ dryRun: false, results }, null, 2)}\n`);
+  }
+  return results.every((r) => r.exitCode === 0 && !r.timedOut) ? 0 : 1;
+}
+
+async function handleUndo(
+  positionals: string[],
+  flags: Record<string, string | boolean>,
+  io: CliIo,
+  overrides: CliRuntimeOverrides,
+): Promise<number> {
+  const rawId = positionals[1] ?? getStringFlag(flags, 'id') ?? '';
+  const targetId = SafeEntityIdSchema.parse(rawId.replace(/^bw\/sprint\//, ''));
+  const repoDir = resolveRepoDir(flags, overrides.cwd ?? process.cwd());
+  const jsonMode = getBoolFlag(flags, 'json');
+
+  return withCliRuntime(repoDir, flags, overrides, async (runtime) => {
+    const board = await runtime.bus.loadBoard();
+    const kind = await resolveSprintOrTaskTarget(runtime, targetId);
+
+    if (kind === 'sprint') {
+      const sprintTasks = board.tasks.filter((t) => t.sprintId === targetId);
+      const sprintBranch = buildSprintBranchName(targetId);
+      const branchState = await runtime.worktrees.inspectBranchMergeState(sprintBranch);
+
+      if (sprintTasks.length === 0 && !branchState.exists) {
+        throw new BhaaratxaError({
+          code: 'BW_UNDO_TARGET_NOT_FOUND',
+          what: `No sprint tasks or branch found for "${targetId}".`,
+          fix: 'Verify the sprintId with "bw status" before running "bw undo".',
+          recovery: { safeToRetry: false, sideEffects: 'none' },
+        });
+      }
+
+      const alreadyMerged =
+        (sprintTasks.length > 0 && sprintTasks.every((t) => t.column === 'done') && !branchState.exists) ||
+        branchState.mergedIntoTarget;
+      if (alreadyMerged) {
+        throw new BhaaratxaError({
+          code: 'BW_UNDO_MERGED_COMMIT_PROTECTED',
+          what: `Sprint "${targetId}" is already merged into ${branchState.targetBranch}; bw undo refuses to rewrite merged base branch history.`,
+          fix: `Inspect "git log -n 5 ${branchState.targetBranch}" and run "git revert <merge-sha>" explicitly if you intend to revert a merged sprint.`,
+          recovery: { safeToRetry: false, sideEffects: 'none' },
+        });
+      }
+
+      const discarded = await runtime.discardSprint(targetId);
+      const payload = { ok: discarded.removed || discarded.worktreeRetained === false, kind: 'sprint', targetId, ...discarded };
+      if (jsonMode) {
+        io.stdout(`${JSON.stringify(payload, null, 2)}\n`);
+      } else {
+        io.stdout(`Undid unmerged sprint ${targetId} (${discarded.branchName}).\n`);
+      }
+      return 0;
+    }
+
+    const task = board.tasks.find((t) => t.id === targetId);
+    if (!task) {
+      throw new BhaaratxaError({
+        code: 'BW_UNDO_TARGET_NOT_FOUND',
+        what: `Task "${targetId}" was not found on .bhaaratxa/board.json.`,
+        fix: 'Verify the taskId with "bw status" before running "bw undo".',
+        recovery: { safeToRetry: false, sideEffects: 'none' },
+      });
+    }
+
+    const branchState = task.worktreeBranch
+      ? await runtime.worktrees.inspectBranchMergeState(task.worktreeBranch)
+      : { exists: false, mergedIntoTarget: false, targetBranch: 'HEAD' };
+    if (task.column === 'done' && (!branchState.exists || branchState.mergedIntoTarget)) {
+      throw new BhaaratxaError({
+        code: 'BW_UNDO_MERGED_COMMIT_PROTECTED',
+        what: `Task "${targetId}" is already merged cleanly into ${branchState.targetBranch}; bw undo will not alter base branch history.`,
+        fix: `Run "git revert <commit-sha>" explicitly on ${branchState.targetBranch} to revert merged commits.`,
+        recovery: { safeToRetry: false, sideEffects: 'none' },
+      });
+    }
+
+    const res = await runtime.discardWorktree(targetId);
+    const payload = { ok: res.removed || res.worktreeRetained === false, kind: 'task', targetId, ...res };
+    if (jsonMode) {
+      io.stdout(`${JSON.stringify(payload, null, 2)}\n`);
+    } else {
+      io.stdout(`Undid unmerged task worktree for ${targetId} (${res.branchName}).\n`);
+    }
+    return 0;
+  });
+}
+
 async function handleAsk(
   positionals: string[],
   flags: Record<string, string | boolean>,
@@ -1393,7 +1704,11 @@ async function handleAsk(
     throw new Error('Provide a prompt: bw ask "Explain the sprint architecture"');
   }
 
-  const providerId = ProviderIdSchema.parse(getStringFlag(flags, 'provider') ?? defaultProviderFromEnv(env));
+  const localOnly = getBoolFlag(flags, 'local-only');
+  const providerId = ProviderIdSchema.parse(
+    getStringFlag(flags, 'provider') ?? (localOnly ? 'ollama' : defaultProviderFromEnv(env)),
+  );
+  assertAllowedProviderEgress({ providerId, localOnly, env });
   const model = getStringFlag(flags, 'model') ?? DEFAULT_MODEL_BY_PROVIDER[providerId];
   const adapters = overrides.adapters ?? buildDefaultAdapters();
   const adapter = adapters.get(providerId);
@@ -1428,12 +1743,20 @@ async function handleAsk(
     }
   }
 
+  const outbound = sanitizeOutboundTurn({
+    systemPrompt,
+    messages: [{ role: 'user', content: promptText }],
+  });
+  if (outbound.redactionsApplied > 0) {
+    io.stderr(`[security] scrubbed potential secret pattern(s) before outbound transmission\n`);
+  }
+
   const controller = new AbortController();
   for await (const chunk of adapter.streamTurn(
     {
       model,
-      systemPrompt,
-      messages: [{ role: 'user', content: promptText }],
+      systemPrompt: outbound.systemPrompt,
+      messages: outbound.messages,
       tools: [],
     },
     apiKey,
@@ -1463,7 +1786,7 @@ export async function runWorkforceCli(
     wantsJson = getBoolFlag(flags, 'json');
 
     if (getBoolFlag(flags, 'version')) {
-      io.stdout(`bhaaratxa-workforce v${overrides.version ?? '0.3.0'}\n`);
+      io.stdout(`bhaaratxa-workforce v${overrides.version ?? '0.3.1'}\n`);
       return 0;
     }
 
@@ -1505,6 +1828,12 @@ export async function runWorkforceCli(
         return await handleMerge(positionals, flags, io, overrides);
       case 'discard':
         return await handleDiscard(positionals, flags, io, overrides);
+      case 'undo':
+        return await handleUndo(positionals, flags, io, overrides);
+      case 'audit':
+        return await handleAudit(flags, io, overrides);
+      case 'replay':
+        return await handleReplay(positionals, flags, io, overrides);
       case 'ask':
         return await handleAsk(positionals, flags, io, overrides);
       default:

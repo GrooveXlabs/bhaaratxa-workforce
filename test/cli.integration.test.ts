@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { ProviderId } from '@shared/busTypes';
 import type { ProviderAdapter, ProviderTurnRequest } from '../src/main/runtime/native/providers/types';
 import { parseCliArgs, runWorkforceCli } from '../src/cli/workforceCli';
 
@@ -454,5 +455,244 @@ describe('Bhaaratxa Workforce Standalone CLI', () => {
     expect(ansRes.ok).toBe(true);
     expect(ansRes.task.column).toBe('todo');
     expect(ansRes.task.humanQuestion.answer).toBe('Yes use 8080');
+  }, 60_000);
+
+  it('enforces v0.3.1 pre-egress scrubbing in bw ask, --local-only egress lock, --dry-run sprint, bw audit/replay tamper fail-closed, and bw undo safety', async () => {
+    const repoDir = initGitRepo('bw-cli-v031-');
+    const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bw-cli-v031-cfg-'));
+    tempDirs.push(repoDir, configDir);
+
+    const seenAskPrompts: string[] = [];
+    const ollamaLoopbackAdapter: ProviderAdapter = {
+      id: 'ollama',
+      async *streamTurn(req: ProviderTurnRequest) {
+        seenAskPrompts.push(req.messages.map((m) => m.content).join('\n'));
+        if (req.tools.length === 0) {
+          yield { textDelta: 'Loopback ollama answer ok', finishReason: 'stop' };
+          return;
+        }
+        if (req.messages.length === 1) {
+          yield {
+            toolCalls: [
+              {
+                id: 'tc-dry-cli',
+                name: 'write_file',
+                argumentsJson: JSON.stringify({ path: 'dry_artifact.txt', content: 'nope' }),
+              },
+            ],
+            finishReason: 'tool_calls',
+          };
+          return;
+        }
+        yield { textDelta: 'Dry-run sprint finished cleanly.', finishReason: 'stop' };
+      },
+    };
+
+    const airouterShellAdapter: ProviderAdapter = {
+      id: 'airouter',
+      async *streamTurn(req: ProviderTurnRequest) {
+        seenAskPrompts.push(req.messages.map((m) => m.content).join('\n'));
+        if (req.tools.length === 0) {
+          yield { textDelta: 'Cloud ask ok', finishReason: 'stop' };
+          return;
+        }
+        const sys = req.systemPrompt ?? '';
+        const hasToolResult = req.messages.some((m) => m.role === 'tool');
+        if (sys.includes('Engineering Lead / Orchestrator')) {
+          if (!hasToolResult) {
+            yield {
+              toolCalls: [
+                {
+                  id: 'lead-wr-1',
+                  name: 'write_file',
+                  argumentsJson: JSON.stringify({ path: 'sprint_note.txt', content: 'from sprint\n' }),
+                },
+              ],
+              finishReason: 'tool_calls',
+            };
+            return;
+          }
+          yield { textDelta: 'Sprint lead finished cleanly.', finishReason: 'stop' };
+          return;
+        }
+        if (!hasToolResult) {
+          yield {
+            toolCalls: [
+              {
+                id: 'sh-1',
+                name: 'run_shell',
+                argumentsJson: JSON.stringify({ command: 'node -e "console.log(42)"' }),
+              },
+            ],
+            finishReason: 'tool_calls',
+          };
+          return;
+        }
+        yield { textDelta: 'Shell task done.', finishReason: 'stop' };
+      },
+    };
+
+    const adapters = new Map<ProviderId, ProviderAdapter>([
+      ['airouter', airouterShellAdapter],
+      ['ollama', ollamaLoopbackAdapter],
+    ]);
+    const env = { AIROUTER_API_KEY: 'sk-v031-cloud-secret' };
+
+    // 1. bw ask scrubs AWS key & partial PEM before outbound provider call
+    const askCap = captureIo();
+    const fakeAws = `AKIA${'1234567890ABCDEF'}`;
+    const fakePem = ['-----BEGIN RSA PRIVATE KEY-----', 'MIIEowIBAAKCAQEAtestbase64secretline1234'].join('\n');
+    expect(
+      await runWorkforceCli(
+        ['ask', `Check ${fakeAws} and\n${fakePem}`, '--provider', 'airouter', '--repo', repoDir],
+        askCap.io,
+        { env, adapters, configDir },
+      ),
+    ).toBe(0);
+    expect(askCap.stderrText).toContain('scrubbed potential secret');
+    expect(seenAskPrompts[0]).not.toContain(fakeAws);
+    expect(seenAskPrompts[0]).not.toContain('MIIEowIBAAKCAQEAtestbase64secretline1234');
+
+    // 2. --local-only blocks cloud provider and remote OLLAMA_HOST, allows loopback 127.0.0.1
+    const blockCloudCap = captureIo();
+    expect(
+      await runWorkforceCli(['ask', 'hi', '--provider', 'airouter', '--local-only', '--json'], blockCloudCap.io, {
+        env,
+        adapters,
+        configDir,
+      }),
+    ).toBe(1);
+    expect(blockCloudCap.stderrText).toContain('BW_LOCAL_ONLY_EGRESS_BLOCKED');
+
+    const blockRemoteOllamaCap = captureIo();
+    expect(
+      await runWorkforceCli(['ask', 'hi', '--provider', 'ollama', '--local-only', '--json'], blockRemoteOllamaCap.io, {
+        env: { OLLAMA_HOST: 'https://ollama.remote.example:11434' },
+        adapters,
+        configDir,
+      }),
+    ).toBe(1);
+    expect(blockRemoteOllamaCap.stderrText).toContain('BW_LOCAL_ONLY_EGRESS_BLOCKED');
+
+    const okLocalCap = captureIo();
+    expect(
+      await runWorkforceCli(['ask', 'hi', '--local-only'], okLocalCap.io, {
+        env: { ...env, OLLAMA_HOST: 'http://127.0.0.1:11434' },
+        adapters,
+        configDir,
+      }),
+    ).toBe(0);
+    expect(okLocalCap.stdoutText).toContain('Loopback ollama answer ok');
+
+    // 3. Init repo, hire agent, test --dry-run sprint writes 0 files
+    await runWorkforceCli(['init', '--repo', repoDir], captureIo().io, { env, adapters, configDir });
+    await runWorkforceCli(['consent', 'accept'], captureIo().io, { configDir });
+
+    const dryCap = captureIo({ isInteractive: false });
+    expect(
+      await runWorkforceCli(
+        ['sprint', 'Propose clean change', '--repo', repoDir, '--provider', 'ollama', '--local-only', '--dry-run', '-y', '--json'],
+        dryCap.io,
+        { env: { OLLAMA_HOST: 'http://127.0.0.1:11434' }, adapters, configDir },
+      ),
+    ).toBe(0);
+    const dryRes = JSON.parse(dryCap.stdoutText) as { sprintId: string; dryRun: boolean; localOnly: boolean };
+    expect(dryRes.dryRun).toBe(true);
+    expect(dryRes.localOnly).toBe(true);
+    expect(fs.existsSync(path.join(repoDir, 'dry_artifact.txt'))).toBe(false);
+
+    // 4. Execute run_shell -> verify bw audit -> test bw replay (--dry-run and -y) -> tamper test
+    expect(
+      await runWorkforceCli(
+        ['hire', '--repo', repoDir, '--id', 'dev-shell', '--role', 'backend-systems-engineer', '--provider', 'airouter'],
+        captureIo().io,
+        { env, adapters, configDir },
+      ),
+    ).toBe(0);
+    expect(
+      await runWorkforceCli(
+        ['task', 'add', '--repo', repoDir, '--id', 'BW-960', '--title', 'Run audited shell check', '--assign', 'dev-shell'],
+        captureIo().io,
+        { env, adapters, configDir },
+      ),
+    ).toBe(0);
+    expect(
+      await runWorkforceCli(['run', 'BW-960', '--repo', repoDir, '-y'], captureIo().io, { env, adapters, configDir }),
+    ).toBe(0);
+
+    const auditCap = captureIo();
+    expect(
+      await runWorkforceCli(['audit', '--repo', repoDir, '--verify', '--json'], auditCap.io, { env, configDir }),
+    ).toBe(0);
+    const auditRes = JSON.parse(auditCap.stdoutText) as { valid: boolean; count: number; entries: Array<{ seq: number; taskId: string }> };
+    expect(auditRes.valid).toBe(true);
+    expect(auditRes.count).toBeGreaterThanOrEqual(1);
+    expect(auditRes.entries[0]?.taskId).toBe('BW-960');
+
+    const replayDryCap = captureIo();
+    expect(
+      await runWorkforceCli(['replay', '1', '--repo', repoDir, '--dry-run', '--json'], replayDryCap.io, { env, configDir }),
+    ).toBe(0);
+    expect(JSON.parse(replayDryCap.stdoutText).dryRun).toBe(true);
+
+    const replayCap = captureIo({ isInteractive: false });
+    expect(
+      await runWorkforceCli(['replay', '1', '--repo', repoDir, '-y', '--json'], replayCap.io, { env, configDir }),
+    ).toBe(0);
+    const replayRes = JSON.parse(replayCap.stdoutText) as { results: Array<{ exitCode: number }> };
+    expect(replayRes.results[0]?.exitCode).toBe(0);
+
+    // Tamper .bhaaratxa/audit/exec.jsonl and assert fail-closed on both audit and replay
+    const execAuditPath = path.join(repoDir, '.bhaaratxa', 'audit', 'exec.jsonl');
+    const tampered = fs.readFileSync(execAuditPath, 'utf8').replace('"exitCode":0', '"exitCode":9');
+    fs.writeFileSync(execAuditPath, tampered, 'utf8');
+
+    const auditFailCap = captureIo();
+    expect(
+      await runWorkforceCli(['audit', '--repo', repoDir, '--verify', '--json'], auditFailCap.io, { env, configDir }),
+    ).toBe(1);
+    expect(JSON.parse(auditFailCap.stdoutText).valid).toBe(false);
+
+    const replayFailCap = captureIo();
+    expect(
+      await runWorkforceCli(['replay', '1', '--repo', repoDir, '-y', '--json'], replayFailCap.io, { env, configDir }),
+    ).toBe(1);
+    expect(replayFailCap.stderrText).toContain('BW_AUDIT_CHAIN_INVALID');
+
+    // 5. bw undo works on unmerged sprint and blocks already-merged sprint
+    const unmergedSprintCap = captureIo({ isInteractive: false });
+    expect(
+      await runWorkforceCli(
+        ['sprint', 'Sprint to undo cleanly', '--repo', repoDir, '--provider', 'airouter', '-y', '--json'],
+        unmergedSprintCap.io,
+        { env, adapters, configDir },
+      ),
+    ).toBe(0);
+    const unmergedSprint = JSON.parse(unmergedSprintCap.stdoutText) as { sprintId: string };
+
+    const undoOkCap = captureIo();
+    expect(
+      await runWorkforceCli(['undo', unmergedSprint.sprintId, '--repo', repoDir, '--json'], undoOkCap.io, {
+        env,
+        adapters,
+        configDir,
+      }),
+    ).toBe(0);
+    expect(JSON.parse(undoOkCap.stdoutText).ok).toBe(true);
+
+    // Wait-less sequential sprint -> merge -> verify bw undo refuses merged commit rewrite
+    // (Use task BW-960 merge onto main via bw merge + bw undo BW-960)
+    expect(
+      await runWorkforceCli(['merge', 'BW-960', '--repo', repoDir], captureIo().io, { env, adapters, configDir }),
+    ).toBe(0);
+    const undoMergedCap = captureIo();
+    expect(
+      await runWorkforceCli(['undo', 'BW-960', '--repo', repoDir, '--json'], undoMergedCap.io, {
+        env,
+        adapters,
+        configDir,
+      }),
+    ).toBe(1);
+    expect(undoMergedCap.stderrText).toContain('BW_UNDO_MERGED_COMMIT_PROTECTED');
   }, 60_000);
 });

@@ -421,6 +421,32 @@ export class WorktreeManager {
     return res.ok;
   }
 
+  /** Inspects whether a branch exists and has already been integrated into `targetBranch` (via ancestor check). */
+  async inspectBranchMergeState(
+    branchName: string,
+    targetBranch?: string,
+  ): Promise<{ exists: boolean; mergedIntoTarget: boolean; targetBranch: string }> {
+    const probe = await probeGitWorkspace(this.projectRoot);
+    const resolvedTarget =
+      targetBranch ??
+      (probe.defaultBranch && probe.defaultBranch !== 'HEAD' ? probe.defaultBranch : 'HEAD');
+    const exists = await this.branchExists(branchName);
+    if (!exists) {
+      return { exists: false, mergedIntoTarget: false, targetBranch: resolvedTarget };
+    }
+    const ancestorRes = await runGit(this.projectRoot, [
+      'merge-base',
+      '--is-ancestor',
+      `refs/heads/${branchName}`,
+      resolvedTarget,
+    ]);
+    return {
+      exists: true,
+      mergedIntoTarget: ancestorRes.ok,
+      targetBranch: resolvedTarget,
+    };
+  }
+
   async ensureWorktree(
     agentId: string,
     taskId: string,

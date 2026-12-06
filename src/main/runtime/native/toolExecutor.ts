@@ -16,6 +16,7 @@ import { BhaaratxaError } from '@shared/errors';
 import { findRoleTemplate } from '@shared/roles';
 import { writeAtomic } from '../../bus/atomicFs';
 import { WorkspaceBus, type MemorySectionHeading } from '../../bus/workspaceBus';
+import { appendExecAuditEntry } from '../../security/execAuditLedger';
 import {
   assertMutableWorktreePath,
   deleteContainedFile,
@@ -29,11 +30,15 @@ import type { ProviderToolSpec } from './providers/types';
 export interface ToolExecutionContext {
   agentId: string;
   taskId?: string | null;
+  sprintId?: string | null;
+  dryRun?: boolean;
+  auditProjectRoot?: string;
   worktreeRoot: string;
   bus: WorkspaceBus;
   approvalGate: ApprovalGate;
   signal?: AbortSignal;
   isLeadAgent?: boolean;
+  onDryRunPreview?: (entry: { toolName: string; summary: string; target?: string }) => void;
   onWorkspaceWrite?: () => void;
   onTaskMailSent?: () => void;
   onMemoryUpdated?: () => void;
@@ -435,7 +440,7 @@ async function resolveWin32DirectSpawn(
   return { command: rawExe, args: [...args] };
 }
 
-async function execContainedShell(
+export async function execContainedShell(
   cwd: string,
   command: string,
   timeoutMs: number,
@@ -605,6 +610,12 @@ export async function executeNativeTool(
     case 'write_file': {
       const targetPath = String(rawArgs.path ?? '');
       const content = String(rawArgs.content ?? '');
+      assertMutableWorktreePath(ctx.worktreeRoot, targetPath);
+      if (ctx.dryRun) {
+        const bytes = Buffer.byteLength(content, 'utf8');
+        ctx.onDryRunPreview?.({ toolName: 'write_file', target: targetPath, summary: `Would write ${bytes}B to ${targetPath}` });
+        return JSON.stringify({ ok: true, dryRun: true, action: 'write_file', path: targetPath, bytes });
+      }
       const safeTarget = assertMutableWorktreePath(ctx.worktreeRoot, targetPath);
       await writeAtomic(safeTarget, content);
       ctx.onWorkspaceWrite?.();
@@ -634,6 +645,10 @@ export async function executeNativeTool(
           recovery: { safeToRetry: true, sideEffects: 'none' },
         });
       }
+      if (ctx.dryRun) {
+        ctx.onDryRunPreview?.({ toolName: 'edit_file', target: targetPath, summary: `Would edit ${targetPath}` });
+        return JSON.stringify({ ok: true, dryRun: true, action: 'edit_file', path: targetPath });
+      }
       const updated = current.slice(0, idx) + replacement + current.slice(idx + targetStr.length);
       await writeAtomic(safeTarget, updated);
       ctx.onWorkspaceWrite?.();
@@ -658,6 +673,19 @@ export async function executeNativeTool(
 
     case 'run_shell': {
       const command = String(rawArgs.command ?? '');
+      const parsedArgv = tokenizeCommandArgv(command);
+      if (ctx.dryRun) {
+        if (!parsedArgv || parsedArgv.length === 0) {
+          throw new ToolPolicyError({
+            code: 'BW_SHELL_OPERATORS_BLOCKED',
+            what: 'run_shell requires clean argv without shell operators (&&, ||, |, ;, >, <, $(), %VAR%) or unbalanced quotes.',
+            fix: 'Execute one clean command at a time without shell chaining operators.',
+            recovery: { safeToRetry: true, sideEffects: 'none' },
+          });
+        }
+        ctx.onDryRunPreview?.({ toolName: 'run_shell', target: command, summary: `Would execute shell command: ${command}` });
+        return JSON.stringify({ ok: true, dryRun: true, action: 'run_shell', command, argv: parsedArgv });
+      }
       const timeoutMs = typeof rawArgs.timeoutMs === 'number'
         ? Math.max(100, Math.min(MAX_SHELL_TIMEOUT_MS, Math.floor(rawArgs.timeoutMs)))
         : DEFAULT_SHELL_TIMEOUT_MS;
@@ -676,7 +704,19 @@ export async function executeNativeTool(
           recovery: { safeToRetry: true, sideEffects: 'none' },
         });
       }
+      const shellStart = Date.now();
       const res = await execContainedShell(ctx.worktreeRoot, command, timeoutMs, ctx.signal);
+      await appendExecAuditEntry(ctx.auditProjectRoot ?? ctx.bus.projectRoot, {
+        agentId: ctx.agentId,
+        taskId: ctx.taskId ?? null,
+        sprintId: ctx.sprintId ?? null,
+        command,
+        argv: parsedArgv ?? [command],
+        cwd: ctx.worktreeRoot,
+        exitCode: res.exitCode,
+        durationMs: Date.now() - shellStart,
+        timedOut: res.timedOut,
+      }).catch(() => undefined);
       return JSON.stringify(res);
     }
 
@@ -757,6 +797,10 @@ export async function executeNativeTool(
       const trackedCheck = await execBoundedReadGit(ctx.worktreeRoot, ['ls-files', '--error-unmatch', relNorm], 512)
         .then(() => 'tracked')
         .catch(() => 'untracked');
+      if (ctx.dryRun) {
+        ctx.onDryRunPreview?.({ toolName: 'delete_file', target: relNorm, summary: `Would delete ${relNorm}` });
+        return JSON.stringify({ ok: true, dryRun: true, action: 'delete_file', path: relNorm, trackedState: trackedCheck });
+      }
       const outcome = await ctx.approvalGate.requestApproval({
         agentId: ctx.agentId,
         action: 'destructive_write',

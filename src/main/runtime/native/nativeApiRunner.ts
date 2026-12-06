@@ -7,6 +7,7 @@ import { scrubSecrets, toCliErrorEnvelope } from '@shared/errors';
 import type { AgentActivityEvent } from '@shared/events';
 import { CircuitBreaker } from '../../bus/circuitBreaker';
 import { WorkspaceBus } from '../../bus/workspaceBus';
+import { assertAllowedProviderEgress, sanitizeOutboundTurn } from '../../security/egressPolicy';
 import { KeyVault } from '../../security/keyVault';
 import { ApprovalGate } from '../approvalGate';
 import { estimateModelUsdCost, SprintBudgetLedger } from '../sprintBudget';
@@ -22,6 +23,9 @@ export interface NativeRunRequest {
   initialPrompt: string;
   priorMessages?: ProviderMessage[];
   isLeadAgent?: boolean;
+  sprintId?: string | null;
+  localOnly?: boolean;
+  dryRun?: boolean;
   budgetLedger?: SprintBudgetLedger;
   maxTurns?: number;
   signal?: AbortSignal;
@@ -99,6 +103,10 @@ export class NativeApiRunner {
   }
 
   async runTask(providerId: ProviderId, req: NativeRunRequest): Promise<NativeRunResult> {
+    assertAllowedProviderEgress({
+      providerId,
+      localOnly: req.localOnly,
+    });
     const adapter = this.adapters.get(providerId);
     if (!adapter) {
       throw new Error(`No ProviderAdapter registered for "${providerId}".`);
@@ -168,11 +176,25 @@ export class NativeApiRunner {
         let turnCacheCreate = 0;
 
         try {
+          const outbound = sanitizeOutboundTurn({
+            systemPrompt: req.systemPrompt,
+            messages,
+          });
+          if (outbound.redactionsApplied > 0) {
+            this.emitEvent({
+              type: 'agent.lifecycle',
+              ts: new Date().toISOString(),
+              agentId: req.agentId,
+              mode: 'native_byok',
+              state: 'working',
+              detail: `Pre-egress guard scrubbed ${outbound.redactionsApplied} sensitive value(s) before dispatch.`,
+            });
+          }
           for await (const chunk of adapter.streamTurn(
             {
               model: req.model,
-              systemPrompt: req.systemPrompt,
-              messages,
+              systemPrompt: outbound.systemPrompt,
+              messages: outbound.messages,
               tools: [...NATIVE_AGENT_TOOLS],
             },
             apiKey,
@@ -361,6 +383,9 @@ export class NativeApiRunner {
             toolResultStr = await executeNativeTool(call.name, parsedArgs, {
               agentId: req.agentId,
               taskId: req.taskId,
+              sprintId: req.sprintId,
+              dryRun: req.dryRun,
+              auditProjectRoot: this.bus.projectRoot,
               worktreeRoot: req.worktreeRoot,
               bus: this.bus,
               approvalGate: this.approvalGate,
