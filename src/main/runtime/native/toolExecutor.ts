@@ -17,7 +17,7 @@ import { BhaaratxaError } from '@shared/errors';
 import { findRoleTemplate } from '@shared/roles';
 import { writeAtomic } from '../../bus/atomicFs';
 import { WorkspaceBus, type MemorySectionHeading } from '../../bus/workspaceBus';
-import { appendExecAuditEntry, computeTextSha256 } from '../../security/execAuditLedger';
+import { appendExecAuditEntry, computeTextSha256, prepareExecAuditWrite } from '../../security/execAuditLedger';
 import {
   assertMutableWorktreePath,
   deleteContainedFile,
@@ -409,7 +409,26 @@ function computePackageManifestHash(worktreeRoot: string): string | null {
   return hash.digest('hex');
 }
 
-function extractNodeScriptFromCmdShim(shimPath: string, shimContent: string): string | null {
+export interface Win32DirectSpawnDeps {
+  execPath?: string;
+  existsSync?: (p: string) => boolean;
+  readFile?: (p: string) => Promise<string>;
+  whereLookup?: (exe: string, cwd: string) => Promise<string[]>;
+}
+
+function defaultWhereLookup(exe: string, cwd: string): Promise<string[]> {
+  return new Promise<string[]>((resolve) => {
+    execFile('where.exe', [exe], { cwd, timeout: 3000, windowsHide: true }, (_err, stdout) => {
+      resolve((stdout ?? '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
+    });
+  });
+}
+
+function extractNodeScriptFromCmdShim(
+  shimPath: string,
+  shimContent: string,
+  existsSyncFn: (p: string) => boolean = fs.existsSync,
+): string | null {
   const shimDir = path.win32.dirname(shimPath);
   const nodeJsRe = /["']?((?:%~?dp0%|%~?dp0|%dp0%)[^"'\r\n]*?\.(?:mjs|cjs|js))["']?/gi;
   for (const match of shimContent.matchAll(nodeJsRe)) {
@@ -420,18 +439,28 @@ function extractNodeScriptFromCmdShim(shimPath: string, shimContent: string): st
       .replace(/^%~?dp0[\\/]?/i, '')
       .replace(/^%dp0%[\\/]?/i, '');
     const candidate = path.win32.normalize(path.win32.join(shimDir, normalizedRel));
-    if (fs.existsSync(candidate)) {
+    if (existsSyncFn(candidate)) {
       return candidate;
     }
   }
   return null;
 }
 
-async function resolveWin32DirectSpawn(
+/**
+ * Resolves a Windows command or `.cmd`/`.bat` shim directly to an executable entrypoint
+ * without invoking `cmd.exe` when safe, rejecting workspace overrides of global toolchains.
+ */
+export async function resolveWin32DirectSpawn(
   cwd: string,
   rawExe: string,
   args: readonly string[],
+  deps: Win32DirectSpawnDeps = {},
 ): Promise<{ command: string; args: string[] }> {
+  const existsSyncFn = deps.existsSync ?? fs.existsSync;
+  const readFileFn = deps.readFile ?? ((p: string) => fs.promises.readFile(p, 'utf8'));
+  const execPath = deps.execPath ?? process.execPath;
+  const whereLookup = deps.whereLookup ?? defaultWhereLookup;
+
   const baseName = path.basename(rawExe);
   const baseNoExt = baseName.replace(/\.(?:exe|cmd|bat|ps1)$/i, '').toLowerCase();
   const isGlobalToolchain = GLOBAL_TOOLCHAIN_EXES.has(baseNoExt);
@@ -440,7 +469,8 @@ async function resolveWin32DirectSpawn(
   const candidates: string[] = [];
 
   if (path.isAbsolute(rawExe) || rawExe.includes('/') || rawExe.includes('\\')) {
-    if (isGlobalToolchain && isPathInsideDir(cwd, rawExe)) {
+    const resolvedRawExe = path.isAbsolute(rawExe) ? rawExe : path.resolve(cwd, rawExe);
+    if (isGlobalToolchain && isPathInsideDir(cwd, resolvedRawExe)) {
       throw new ToolPolicyError({
         code: 'BW_UNTRUSTED_TOOL_PATH',
         what: `Refusing workspace-local override for global toolchain "${baseName}".`,
@@ -448,7 +478,7 @@ async function resolveWin32DirectSpawn(
         recovery: { safeToRetry: false, sideEffects: 'none' },
       });
     }
-    candidates.push(rawExe);
+    candidates.push(resolvedRawExe);
   } else {
     if (!isGlobalToolchain) {
       if (!hasExt) {
@@ -457,11 +487,7 @@ async function resolveWin32DirectSpawn(
         candidates.push(path.join(localBinDir, baseName));
       }
     }
-    const whereOut = await new Promise<string[]>((resolve) => {
-      execFile('where.exe', [rawExe], { cwd, timeout: 3000, windowsHide: true }, (_err, stdout) => {
-        resolve((stdout ?? '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
-      });
-    });
+    const whereOut = await whereLookup(rawExe, cwd);
     for (const found of whereOut) {
       if (isGlobalToolchain && isPathInsideDir(cwd, found)) {
         continue;
@@ -471,18 +497,18 @@ async function resolveWin32DirectSpawn(
   }
 
   for (const candidate of candidates) {
-    if (!fs.existsSync(candidate)) continue;
+    if (!existsSyncFn(candidate)) continue;
     const ext = path.win32.extname(candidate).toLowerCase();
     if (ext === '.exe') {
       return { command: candidate, args: [...args] };
     }
     if (ext === '.cmd' || ext === '.bat') {
-      const shimText = await fs.promises.readFile(candidate, 'utf8').catch(() => '');
-      const nodeScript = extractNodeScriptFromCmdShim(candidate, shimText);
+      const shimText = await readFileFn(candidate).catch(() => '');
+      const nodeScript = extractNodeScriptFromCmdShim(candidate, shimText, existsSyncFn);
       if (nodeScript) {
-        return { command: process.execPath, args: [nodeScript, ...args] };
+        return { command: execPath, args: [nodeScript, ...args] };
       }
-      const exeTarget = extractExeFromCmdShim(candidate, shimText, fs.existsSync);
+      const exeTarget = extractExeFromCmdShim(candidate, shimText, existsSyncFn);
       if (exeTarget) {
         return { command: exeTarget, args: [...args] };
       }
@@ -776,12 +802,14 @@ export async function executeNativeTool(
           });
         }
       }
+      const auditRoot = ctx.auditProjectRoot ?? ctx.bus.projectRoot;
+      await prepareExecAuditWrite(auditRoot);
       const shellStart = Date.now();
       const res = await execContainedShell(ctx.worktreeRoot, command, timeoutMs, ctx.signal);
       const treeSha256 = await execBoundedReadGit(ctx.worktreeRoot, ['write-tree'], 256)
         .then((r) => r.text.trim() || null)
         .catch(() => null);
-      await appendExecAuditEntry(ctx.auditProjectRoot ?? ctx.bus.projectRoot, {
+      await appendExecAuditEntry(auditRoot, {
         agentId: ctx.agentId,
         taskId: ctx.taskId ?? null,
         sprintId: ctx.sprintId ?? null,
@@ -796,7 +824,7 @@ export async function executeNativeTool(
         stderrSha256: computeTextSha256(res.stderr),
         approvalDecisionId: outcome.requestId,
         resolvedCommandPath: res.resolvedPath ?? null,
-      }).catch(() => undefined);
+      });
       return JSON.stringify(res);
     }
 

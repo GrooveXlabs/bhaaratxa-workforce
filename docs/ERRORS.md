@@ -64,9 +64,13 @@ Every structured error returned by `bw` CLI (`--json`), IPC handlers, and native
 - **What:** `--dry-run` propose-only mode was invoked with an external CLI agent (`agy_cli` / `opencode_pty`) whose subprocess tools cannot be intercepted cleanly.
 - **Fix:** Use Mode A native execution (`--provider airouter` or `--provider ollama`) alongside `--dry-run`.
 
-### `BW_AUDIT_CHAIN_INVALID` / `BW_UNDO_MERGED_COMMIT_PROTECTED`
-- **What:** `.bhaaratxa/audit/exec.jsonl` failed SHA-256 hash-chain verification during `bw audit` / `bw replay`, or `bw undo` refused to rewrite commits already integrated onto the base branch.
-- **Fix:** Inspect `.bhaaratxa/audit/exec.jsonl` via `bw audit --verify --json`, and use explicit `git revert <sha>` for already-merged branches.
+### `BW_AUDIT_CHAIN_INVALID` / `BW_AUDIT_KEY_UNAVAILABLE` / `BW_AUDIT_WRITE_FAILED` / `BW_UNDO_MERGED_COMMIT_PROTECTED`
+- **What:** `.bhaaratxa/audit/exec.jsonl` failed SHA-256/HMAC chain verification, `~/.bhaaratxa/audit-hmac.key` failed Windows DPAPI unprotect or schema validation, pre-execution audit write readiness failed (blocking execution fail-closed), or `bw undo` refused to rewrite commits already integrated onto the base branch.
+- **Fix:** Inspect `.bhaaratxa/audit/exec.jsonl` via `bw audit --verify --json`, confirm write permissions on `.bhaaratxa/audit` and Windows `CurrentUser` DPAPI access for `~/.bhaaratxa/audit-hmac.key`, and use explicit `git revert <sha>` for already-merged branches.
+
+### `BW_UNTRUSTED_TOOL_PATH` / `BW_TOCTOU_MANIFEST_MUTATED`
+- **What:** `resolveWin32DirectSpawn` rejected a workspace-local override of a global toolchain (`node`, `npm`, `npx`, `git`, `python`, `cargo`, `go`, `bw`), or `package.json`/`package-lock.json` changed between shell command approval and execution.
+- **Fix:** Remove untrusted toolchain shims inside workspace `node_modules/.bin`, re-inspect package manifests cleanly, and request fresh operator approval before running package scripts.
 
 ---
 

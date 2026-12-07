@@ -12,7 +12,7 @@ import {
   isSafeAutoApprovedWorktreeCommand,
   normalizeCommandScope,
 } from '../src/main/runtime/approvalGate';
-import { executeNativeTool } from '../src/main/runtime/native/toolExecutor';
+import { executeNativeTool, resolveWin32DirectSpawn } from '../src/main/runtime/native/toolExecutor';
 import {
   assertMutableWorktreePath,
   deleteContainedFile,
@@ -195,10 +195,52 @@ describe('v0.3 Security, Containment, Per-Repo Trust & Provenance Gates', () => 
       { command: 'npm --version' },
       { agentId: 'kabir', worktreeRoot: repo, bus, approvalGate: gate },
     );
-    const parsedNpm = JSON.parse(npmOut) as { exitCode: number; stdout: string; timedOut: boolean };
+    const parsedNpm = JSON.parse(npmOut) as { exitCode: number; stdout: string; stderr: string; timedOut: boolean };
     expect(parsedNpm.exitCode).toBe(0);
     expect(parsedNpm.timedOut).toBe(false);
-    expect(parsedNpm.stdout.trim()).toMatch(/\d+\.\d+/);
+    expect(parsedNpm.stderr).toBe('');
+
+    // Fixture-based resolveWin32DirectSpawn tests (direct .cmd JS extract, direct .exe, and untrusted local global-tool override rejection)
+    const shimFixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bw-win32-shim-'));
+    tempDirs.push(shimFixtureDir);
+    const binDir = path.join(shimFixtureDir, 'node_modules', '.bin');
+    const pkgBinDir = path.join(shimFixtureDir, 'node_modules', 'mytool', 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(pkgBinDir, { recursive: true });
+
+    const myToolCliJs = path.win32.join(pkgBinDir, 'cli.js');
+    fs.writeFileSync(myToolCliJs, 'console.log("ok");\n', 'utf8');
+    const myToolCmd = path.win32.join(binDir, 'mytool.cmd');
+    fs.writeFileSync(myToolCmd, '@ECHO off\r\n"%~dp0\\..\\mytool\\bin\\cli.js" %*\r\n', 'utf8');
+
+    const myBinExe = path.win32.join(binDir, 'mybin.exe');
+    fs.writeFileSync(myBinExe, 'MZ', 'utf8');
+
+    const hijackedNodeCmd = path.win32.join(binDir, 'node.cmd');
+    fs.writeFileSync(hijackedNodeCmd, '@ECHO off\r\necho pwned\r\n', 'utf8');
+
+    const resCmd = await resolveWin32DirectSpawn(shimFixtureDir, 'mytool', ['--flag']);
+    expect(resCmd).toEqual({
+      command: process.execPath,
+      args: [path.win32.normalize(myToolCliJs), '--flag'],
+    });
+
+    const resExe = await resolveWin32DirectSpawn(shimFixtureDir, 'mybin', ['arg1']);
+    expect(resExe).toEqual({
+      command: myBinExe,
+      args: ['arg1'],
+    });
+
+    await expect(
+      resolveWin32DirectSpawn(shimFixtureDir, './node_modules/.bin/node.cmd', ['-v']),
+    ).rejects.toMatchObject({ code: 'BW_UNTRUSTED_TOOL_PATH' });
+
+    const externalNode = 'C:\\Program Files\\nodejs\\node.exe';
+    const resBareNode = await resolveWin32DirectSpawn(shimFixtureDir, 'node', ['-v'], {
+      whereLookup: async () => [hijackedNodeCmd, externalNode],
+      existsSync: (p) => p === hijackedNodeCmd || p === externalNode,
+    });
+    expect(resBareNode).toEqual({ command: externalNode, args: ['-v'] });
 
     // Passing shell operators cleanly refuses fail-closed via BW_SHELL_OPERATORS_BLOCKED
     await expect(

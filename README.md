@@ -127,13 +127,19 @@ git tag -a v0.3.0 -m "Release v0.3.0"
 git push origin main v0.3.0
 ```
 
-Configure `WIN_CSC_LINK` + `WIN_CSC_KEY_PASSWORD` (base64 `.pfx`) or Azure Trusted Signing secrets (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`) in **Repository Settings -> Secrets and variables -> Actions** for SmartScreen-verified signed stable builds before linking `bhaaratxa.com` public CTA traffic.
+Configure `WIN_CSC_LINK` + `WIN_CSC_KEY_PASSWORD` (base64 `.pfx`) or Azure Trusted Signing secrets (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT_NAME`, `AZURE_SIGNING_CERT_PROFILE`, `AZURE_SIGNING_PUBLISHER_NAME`) in **Repository Settings -> Secrets and variables -> Actions** for SmartScreen-verified signed stable builds before linking `bhaaratxa.com` public CTA traffic.
 
 #### Verify Release Downloads & Terminal `bw` Registration
 
 ```powershell
-# Verify installer integrity against published SHA256SUMS.txt
-Get-FileHash -Algorithm SHA256 .\Bhaaratxa-Workforce-Setup-0.3.0.exe
+# 1. Verify installer SHA-256 integrity against published SHA256SUMS.txt
+Get-FileHash -Algorithm SHA256 .\Bhaaratxa-Workforce-Setup-0.3.1.exe
+
+# 2. Verify Windows Authenticode publisher signature (signed stable releases)
+signtool verify /pa /v .\Bhaaratxa-Workforce-Setup-0.3.1.exe
+
+# 3. Verify SLSA GitHub build provenance attestation
+gh attestation verify .\Bhaaratxa-Workforce-Setup-0.3.1.exe --repo GrooveXlabs/bhaaratxa-workforce
 ```
 
 Packaged Windows builds include `resources/cli/index.js` and `resources/bin/bw.cmd` (using `ELECTRON_RUN_AS_NODE=1` so no external Node.js installation is required). In Desktop **API Keys & Settings -> Runtime & Safety**, click **Add bw to User PATH** to register `bw` cleanly via Windows `.NET` User PATH APIs without NSIS string-length truncation. Unsigned preview updates require enabling **Include Opt-In Pre-release Channels** in **Diagnostics & Updates**.

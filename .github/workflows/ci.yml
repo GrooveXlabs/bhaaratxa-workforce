@@ -25,10 +25,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js 22 LTS
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "npm"
@@ -40,6 +40,9 @@ jobs:
 
       - name: Install locked dependencies
         run: npm ci
+
+      - name: Blocking lint & security policy gate
+        run: npm run lint
 
       - name: TypeScript typecheck (Main, CLI, Renderer DOM)
         run: npm run typecheck

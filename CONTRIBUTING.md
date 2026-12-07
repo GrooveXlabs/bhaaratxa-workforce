@@ -23,6 +23,7 @@ Every pull request must pass all local gates cleanly before review:
 
 | Command | Purpose |
 |---|---|
+| `npm run lint` | Blocking static hygiene, workflow SHA-pin, SPDX & strict typecheck gate |
 | `npm run typecheck` | Strict TypeScript checking (`tsconfig.node.json` & `tsconfig.web.json`) |
 | `npm test` | Full Vitest unit, containment fuzz, runtime & CLI integration suite |
 | `npm run demo` | Deterministic zero-API-key multi-agent workflow smoke check |

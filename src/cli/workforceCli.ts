@@ -41,6 +41,7 @@ import { assertAllowedProviderEgress, sanitizeOutboundTurn } from '../main/secur
 import {
   appendExecAuditEntry,
   assertVerifiedExecAuditEntries,
+  prepareExecAuditWrite,
   verifyExecAuditChain,
 } from '../main/security/execAuditLedger';
 import { OsConfigStore } from '../main/security/osConfig';
@@ -1580,6 +1581,7 @@ async function handleReplay(
       }
     }
 
+    await prepareExecAuditWrite(repoDir);
     const startedAt = Date.now();
     const res = await execContainedShell(replayCwd, entry.command, 60_000);
     await appendExecAuditEntry(repoDir, {

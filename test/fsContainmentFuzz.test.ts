@@ -17,8 +17,12 @@ import {
   appendExecAuditEntry,
   assertVerifiedExecAuditEntries,
   EXEC_AUDIT_REL_PATH,
+  prepareExecAuditWrite,
   verifyExecAuditChain,
 } from '../src/main/security/execAuditLedger';
+import { WorkspaceBus } from '../src/main/bus/workspaceBus';
+import { ApprovalGate } from '../src/main/runtime/approvalGate';
+import { executeNativeTool } from '../src/main/runtime/native/toolExecutor';
 import {
   assertMutableWorktreePath,
   deleteContainedFile,
@@ -306,5 +310,146 @@ describe('v0.3.1 Security Foundation: fsContainment Fuzz, Pre-Egress Scrubbing, 
 
     await expect(run()).rejects.toThrow(/openai HTTP 400/);
     expect(observedRedirect).toBe('error');
+  });
+
+  it('protects audit HMAC keys with DPAPI, migrates legacy hex keys, and fails closed on corrupt envelopes', async () => {
+    const repo = makeTempDir('bw-dpapi-audit-');
+    const keyDir = makeTempDir('bw-dpapi-keydir-');
+    const keyPath = path.join(keyDir, 'audit-hmac.key');
+
+    // 1. Injected DPAPI protector verifies JSON envelope schema & fail-closed rejection cross-platform
+    const mockDpapi = {
+      protect: async (plain: Buffer) => Buffer.concat([Buffer.from('DPAPI_MOCK:'), plain]),
+      unprotect: async (cipher: Buffer) => {
+        const prefix = Buffer.from('DPAPI_MOCK:');
+        if (!cipher.subarray(0, prefix.length).equals(prefix)) {
+          throw new Error('corrupt cipher');
+        }
+        return Buffer.from(cipher.subarray(prefix.length));
+      },
+    };
+
+    const e1 = await appendExecAuditEntry(
+      repo,
+      {
+        agentId: 'kabir',
+        command: 'git status',
+        argv: ['git', 'status'],
+        cwd: repo,
+        exitCode: 0,
+        durationMs: 8,
+        timedOut: false,
+      },
+      { keyPath, dpapi: mockDpapi, platform: 'win32' },
+    );
+    expect(e1.hmacSha256).toBeTruthy();
+
+    const persistedText = fs.readFileSync(keyPath, 'utf8');
+    const envelope = JSON.parse(persistedText) as { schemaVersion: number; scheme: string; ciphertextB64: string };
+    expect(envelope.schemaVersion).toBe(1);
+    expect(envelope.scheme).toBe('win32-dpapi-current-user');
+    expect(envelope.ciphertextB64).toBeTruthy();
+
+    const verified = await verifyExecAuditChain(repo, { keyPath, dpapi: mockDpapi, platform: 'win32' });
+    expect(verified.valid).toBe(true);
+    expect(verified.keyedHmacVerified).toBe(true);
+
+    // Corrupt envelope must fail closed with BW_AUDIT_KEY_UNAVAILABLE
+    const badKeyPath = path.join(keyDir, 'corrupt-audit.key');
+    fs.writeFileSync(badKeyPath, '{"schemaVersion":1,"scheme":"broken"', 'utf8');
+    await expect(
+      prepareExecAuditWrite(repo, { keyPath: badKeyPath, dpapi: mockDpapi, platform: 'win32' }),
+    ).rejects.toMatchObject({ code: 'BW_AUDIT_KEY_UNAVAILABLE' });
+
+    const emptyKeyPath = path.join(keyDir, 'empty-audit.key');
+    fs.writeFileSync(emptyKeyPath, '   \n', 'utf8');
+    await expect(
+      prepareExecAuditWrite(repo, { keyPath: emptyKeyPath, dpapi: mockDpapi, platform: 'win32' }),
+    ).rejects.toMatchObject({ code: 'BW_AUDIT_KEY_UNAVAILABLE' });
+
+    // Legacy plaintext hex key migration preserves previous ledger verification while encrypting on disk
+    const legacyRepo = makeTempDir('bw-legacy-repo-');
+    const legacyKeyPath = path.join(keyDir, 'legacy-audit.key');
+    const rawHexKey = crypto.randomBytes(32);
+    fs.writeFileSync(legacyKeyPath, `${rawHexKey.toString('hex')}\n`, 'utf8');
+
+    await appendExecAuditEntry(
+      legacyRepo,
+      { agentId: 'arjun', command: 'npm test', argv: ['npm', 'test'], cwd: legacyRepo, exitCode: 0, durationMs: 5, timedOut: false },
+      { keyPath: legacyKeyPath, platform: 'linux' },
+    );
+    expect(fs.readFileSync(legacyKeyPath, 'utf8').trim()).toBe(rawHexKey.toString('hex'));
+
+    await appendExecAuditEntry(
+      legacyRepo,
+      { agentId: 'priya', command: 'git diff', argv: ['git', 'diff'], cwd: legacyRepo, exitCode: 0, durationMs: 6, timedOut: false },
+      { keyPath: legacyKeyPath, dpapi: mockDpapi, platform: 'win32' },
+    );
+    const migratedEnvelope = JSON.parse(fs.readFileSync(legacyKeyPath, 'utf8')) as { scheme?: string; ciphertextB64?: string };
+    expect(migratedEnvelope.scheme).toBe('win32-dpapi-current-user');
+    expect(migratedEnvelope.ciphertextB64).toBeTruthy();
+
+    const verifiedAfterMigration = await verifyExecAuditChain(legacyRepo, {
+      keyPath: legacyKeyPath,
+      dpapi: mockDpapi,
+      platform: 'win32',
+    });
+    expect(verifiedAfterMigration.valid).toBe(true);
+    expect(verifiedAfterMigration.keyedHmacVerified).toBe(true);
+    expect(verifiedAfterMigration.entries).toHaveLength(2);
+  });
+
+  if (process.platform === 'win32') {
+    it('round-trips real Windows CurrentUser DPAPI encryption for audit HMAC keys', async () => {
+      const repo = makeTempDir('bw-real-dpapi-repo-');
+      const keyDir = makeTempDir('bw-real-dpapi-key-');
+      const keyPath = path.join(keyDir, 'audit-hmac.key');
+
+      const e1 = await appendExecAuditEntry(
+        repo,
+        {
+          agentId: 'kabir',
+          command: 'node -v',
+          argv: ['node', '-v'],
+          cwd: repo,
+          exitCode: 0,
+          durationMs: 4,
+          timedOut: false,
+        },
+        { keyPath },
+      );
+      expect(e1.hmacSha256).toBeTruthy();
+      const rawDisk = fs.readFileSync(keyPath, 'utf8');
+      const parsed = JSON.parse(rawDisk) as { schemaVersion: number; scheme: string; ciphertextB64: string };
+      expect(parsed.schemaVersion).toBe(1);
+      expect(parsed.scheme).toBe('win32-dpapi-current-user');
+      expect(parsed.ciphertextB64.length).toBeGreaterThan(32);
+
+      const verified = await verifyExecAuditChain(repo, { keyPath });
+      expect(verified.valid).toBe(true);
+      expect(verified.keyedHmacVerified).toBe(true);
+    });
+  }
+
+  it('blocks run_shell execution fail-closed when pre-execution audit ledger is corrupted', async () => {
+    const repo = makeTempDir('bw-failclosed-shell-');
+    const bus = new WorkspaceBus(repo, { committerOptions: { coalesceMs: 10, maxWaitMs: 30 } });
+    await bus.init();
+    const auditFile = path.join(repo, EXEC_AUDIT_REL_PATH);
+    fs.mkdirSync(path.dirname(auditFile), { recursive: true });
+    fs.writeFileSync(auditFile, '{"broken":\n', 'utf8');
+
+    const markerPath = path.join(repo, 'should-not-run.txt');
+    const gate = new ApprovalGate({ headlessAutoApprove: true });
+    await expect(
+      executeNativeTool(
+        'run_shell',
+        { command: `node -e "require('fs').writeFileSync('${markerPath.replace(/\\/g, '\\\\')}', 'ran')"` },
+        { agentId: 'kabir', worktreeRoot: repo, auditProjectRoot: repo, bus, approvalGate: gate },
+      ),
+    ).rejects.toMatchObject({ code: 'BW_AUDIT_CHAIN_INVALID' });
+
+    expect(fs.existsSync(markerPath)).toBe(false);
+    await bus.shutdown().catch(() => undefined);
   });
 });

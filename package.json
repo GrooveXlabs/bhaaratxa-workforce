@@ -21,6 +21,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
+    "lint": "tsx --tsconfig tsconfig.node.json scripts/lint.ts",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
     "test:watch": "vitest",
