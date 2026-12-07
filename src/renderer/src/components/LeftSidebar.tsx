@@ -20,7 +20,6 @@ export const LeftSidebar: React.FC = () => {
     roster,
     events,
     agentStreams,
-    licenseStatus,
     workspaceInfo,
     selectedAgentId,
     activeNav,
@@ -109,7 +108,7 @@ export const LeftSidebar: React.FC = () => {
                 Bhaaratxa
               </div>
               <div style={{ fontSize: 10, fontFamily: 'var(--bw-font-mono)', color: 'var(--bw-text-muted)' }}>
-                v0.3.0 · {licenseStatus.tier.toUpperCase()}
+                v0.3.1 · APACHE-2.0 OSS
               </div>
             </div>
           </div>

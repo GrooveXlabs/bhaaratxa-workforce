@@ -505,7 +505,9 @@ describe('v0.3 Runtime, Concurrency, Stacking, Budgets & Adapter Resilience', ()
     expect(licCheck.valid).toBe(false);
     expect(licCheck.reason).toBe('invalid_signature');
     expect('maxAgents' in licCheck.capabilities).toBe(false);
-    expect(licCheck.capabilities.otlpTelemetryExport).toBe(false);
+    expect(licCheck.capabilities.otlpTelemetryExport).toBe(true);
+    expect(licCheck.capabilities.customRolePacks).toBe(true);
+    expect(licCheck.capabilities.commercialSupportSla).toBe(false);
   }, 15_000);
 
   it('enforces --local-only egress boundaries and --dry-run zero-mutation semantics in UnifiedAgentRuntime', async () => {

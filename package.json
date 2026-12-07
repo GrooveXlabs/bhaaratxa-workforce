@@ -1,7 +1,7 @@
 {
   "name": "bhaaratxa-workforce",
   "version": "0.3.1",
-  "description": "Bhaaratxa Workforce — Open-Core Autonomous Multi-Agent Engineering Studio & Terminal CLI",
+  "description": "Bhaaratxa Workforce — 100% Open-Source Autonomous Multi-Agent Engineering Studio & Terminal CLI",
   "private": true,
   "license": "Apache-2.0",
   "copyright": "Copyright (c) 2026 Bhaaratxa Technologies Private Limited. All Rights Reserved.",

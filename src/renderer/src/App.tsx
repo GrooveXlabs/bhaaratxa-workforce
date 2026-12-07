@@ -41,8 +41,6 @@ const SettingsVaultModal: React.FC = () => {
   const {
     settingsModalOpen,
     configuredSecrets,
-    licenseStatus,
-    licenseError,
     osConfig,
     preflight,
     cliPathStatus,
@@ -60,8 +58,6 @@ const SettingsVaultModal: React.FC = () => {
     checkForUpdates,
     refreshCliPathStatus,
     installCliToPath,
-    applyLicenseEnvelope,
-    clearLicenseEnvelope,
   } = useWorkforceStore();
 
   const [tab, setTab] = useState<SettingsTab>('keys');
@@ -69,7 +65,6 @@ const SettingsVaultModal: React.FC = () => {
   const [apiKey, setApiKey] = useState('');
   const [modelOverride, setModelOverride] = useState(DEFAULT_MODEL_BY_PROVIDER.airouter);
   const [testingProvider, setTestingProvider] = useState<ProviderId | null>(null);
-  const [licenseInput, setLicenseInput] = useState('');
   const testSeqRef = useRef(0);
 
   useEffect(() => {
@@ -146,7 +141,7 @@ const SettingsVaultModal: React.FC = () => {
               ['keys', 'API Keys'],
               ['safety', 'Runtime & Safety'],
               ['diagnostics', 'Diagnostics & Updates'],
-              ['license', 'License'],
+              ['license', 'Open Source'],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -427,53 +422,20 @@ const SettingsVaultModal: React.FC = () => {
 
         {tab === 'license' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ padding: 10, borderRadius: 5, border: '1px solid rgba(16,185,129,0.35)', background: 'rgba(16,185,129,0.06)' }}>
+            <div style={{ padding: 12, borderRadius: 5, border: '1px solid rgba(16,185,129,0.35)', background: 'rgba(16,185,129,0.06)' }}>
               <div style={{ fontSize: 12, fontWeight: 600, color: '#6EE7B7' }}>
-                Apache-2.0 Open-Core (All Core Capabilities Active)
+                Apache-2.0 Open Source · All Features Unlocked
               </div>
-              <div style={{ fontSize: 11, color: 'var(--bw-text-muted)', marginTop: 3 }}>
-                Uncapped local concurrent agents, isolated Git worktrees, BYOK encrypted keys, and the `bw` CLI are free and unrestricted under Apache-2.0.
+              <div style={{ fontSize: 11, color: 'var(--bw-text-muted)', marginTop: 4, lineHeight: 1.5 }}>
+                100% free and open source under the Apache License 2.0. Uncapped local concurrent agents, isolated Git worktrees, DPAPI key custody, loopback OTLP telemetry export, custom role templates, and the standalone `bw` CLI are unlocked with zero paywalls.
               </div>
             </div>
 
-            <div style={{ fontSize: 12, fontWeight: 600, marginTop: 2 }}>
-              Optional Commercial Support &amp; Enterprise Packs ({licenseStatus.tier.toUpperCase()} · {licenseStatus.valid ? 'VERIFIED' : 'OPEN-CORE STARTER'})
-            </div>
-            <div style={{ fontSize: 11, color: 'var(--bw-text-muted)' }}>
-              Optional offline Ed25519 envelopes activate commercial OTLP export, custom enterprise role packs, and SLA support without modifying open-core features.
-            </div>
-            {licenseError && (
-              <div style={{ padding: 8, borderRadius: 4, border: '1px solid rgba(239,68,68,0.4)', background: 'rgba(239,68,68,0.1)', fontSize: 11, color: '#FCA5A5' }}>
-                {licenseError}
+            <div style={{ padding: 10, borderRadius: 5, border: '1px solid var(--bw-border)', background: '#09090B', fontSize: 11, color: 'var(--bw-text-muted)', lineHeight: 1.55 }}>
+              <div style={{ fontWeight: 600, color: '#F4F4F5', marginBottom: 4 }}>Privacy &amp; Verification Policy</div>
+              <div>
+                Zero phone-home telemetry or analytics. Outbound prompts travel strictly from your workstation to user-configured BYOK endpoints (or loopback Ollama), guarded by pre-egress secret scrubbing, `SHA256SUMS.txt` release manifests, and CycloneDX SBOMs.
               </div>
-            )}
-            <label htmlFor="bw-license-envelope" style={{ fontSize: 11, color: 'var(--bw-text-muted)' }}>
-              Signed JSON Envelope
-            </label>
-            <textarea
-              id="bw-license-envelope"
-              rows={3}
-              className="bw-textarea"
-              placeholder="Paste signed Bhaaratxa Pro/Agency JSON envelope..."
-              value={licenseInput}
-              onChange={(e) => setLicenseInput(e.target.value)}
-            />
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button
-                type="button"
-                className="bw-btn bw-btn-primary"
-                disabled={!licenseInput.trim()}
-                onClick={() => {
-                  if (licenseInput.trim()) void applyLicenseEnvelope(licenseInput.trim());
-                }}
-              >
-                Verify &amp; Activate
-              </button>
-              {licenseStatus.valid && (
-                <button type="button" className="bw-btn" onClick={() => void clearLicenseEnvelope()}>
-                  Clear License
-                </button>
-              )}
             </div>
           </div>
         )}
@@ -923,6 +885,7 @@ export const App: React.FC = () => {
                     <OfficeCanvas
                       roster={roster}
                       events={events}
+                      board={board}
                       themeId={activeTheme}
                       selectedAgentId={selectedAgentId}
                       onSelectAgent={(id) => selectAgent(id, id !== null)}

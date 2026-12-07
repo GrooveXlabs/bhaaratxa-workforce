@@ -56,7 +56,7 @@ jobs:
       - name: Electron + CLI production bundle
         run: npm run build
 
-      - name: Open-Core manifest & secret leak audit
+      - name: Clean-room manifest & secret leak audit
         run: npm run audit:ci
 
       - name: Production dependency CVE audit

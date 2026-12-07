@@ -16,16 +16,18 @@ export interface TierCapabilities {
   readonly commercialSupportSla: boolean;
 }
 
+export const OPEN_SOURCE_CAPABILITIES: TierCapabilities = {
+  tier: 'starter',
+  freeOpenCode: true,
+  byokNativeApi: true,
+  autoSwarmOrchestration: true,
+  otlpTelemetryExport: true,
+  customRolePacks: true,
+  commercialSupportSla: false,
+};
+
 export const TIER_MATRIX: Record<LicenseTier, TierCapabilities> = {
-  starter: {
-    tier: 'starter',
-    freeOpenCode: true,
-    byokNativeApi: true,
-    autoSwarmOrchestration: true,
-    otlpTelemetryExport: false,
-    customRolePacks: false,
-    commercialSupportSla: false,
-  },
+  starter: OPEN_SOURCE_CAPABILITIES,
   pro: {
     tier: 'pro',
     freeOpenCode: true,
@@ -156,10 +158,10 @@ function failClosed(reason: LicenseValidationReason): LicenseValidationResult {
 }
 
 /**
- * Cryptographically validates a `SignedLicenseEnvelope` via pure-ESM `@noble/ed25519` (zero `node:*` imports).
- * Any missing, malformed, tampered, signature-invalid, expired, or lease-stale envelope
- * ALWAYS fails closed to `starter`. The Apache-2.0 core has no local agent cap; Ed25519
- * envelopes only unlock commercial capabilities (OTLP telemetry export and agency role packs).
+ * Cryptographically validates an optional signed envelope via pure-ESM `@noble/ed25519` (zero `node:*` imports).
+ * Missing, malformed, tampered, or expired envelopes fail closed on signature validity while keeping
+ * every Bhaaratxa Workforce capability (`otlpTelemetryExport`, `customRolePacks`, Mode A/B/CLI)
+ * free and unrestricted under the Apache-2.0 Open Source release.
  */
 export async function verifyLicenseEnvelope(
   rawEnvelope: unknown,

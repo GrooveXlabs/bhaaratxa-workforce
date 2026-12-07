@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Bhaaratxa Technologies Private Limited.
 
+import type { BoardTask } from '@shared/busTypes';
 import type { AgentLifecycleState, GuardTier } from '@shared/events';
 import type { AgentAvatarConfig } from '@shared/roles';
 import {
@@ -498,7 +499,7 @@ export function buildStaticOfficeBackdropCanvas(
 }
 
 /**
- * Renders live monitor glow pulse on any desk tile actively occupied by a working engineer.
+ * Renders live monitor glow pulse + scrolling dual-screen IDE syntax lines on occupied workstations.
  */
 export function drawActiveDeskMonitorGlow(
   ctx: CanvasRenderingContext2D,
@@ -507,20 +508,148 @@ export function drawActiveDeskMonitorGlow(
   tileSize: number,
   animPhase: number,
   theme: StudioThemePalette,
+  lifecycleState: AgentLifecycleState = 'working',
 ): void {
   const deskRow = seatTileY - 1;
   if (deskRow < 1) return;
   const px = seatTileX * tileSize;
   const py = deskRow * tileSize;
-  const pulse = 0.55 + Math.sin(animPhase * 4) * 0.2;
+  const pulse = 0.52 + Math.sin(animPhase * 4) * 0.18;
+  const isWaiting = lifecycleState === 'waiting_approval' || lifecycleState === 'blocked';
+  const beamColor = isWaiting ? theme.accentWarning : theme.monitorActive;
 
   ctx.save();
   ctx.globalAlpha = pulse;
-  const grad = ctx.createRadialGradient(px + 16, py + 14, 2, px + 16, py + 14, 22);
-  grad.addColorStop(0, theme.monitorActive);
+  const grad = ctx.createRadialGradient(px + 16, py + 14, 2, px + 16, py + 14, 24);
+  grad.addColorStop(0, beamColor);
   grad.addColorStop(1, 'rgba(16, 185, 129, 0)');
   ctx.fillStyle = grad;
-  ctx.fillRect(px - 6, py - 4, 44, 34);
+  ctx.fillRect(px - 8, py - 4, 48, 34);
+
+  // Scrolling live syntax bars across left & right monitors on 2-tile desk
+  const scrollOffset = Math.floor(animPhase * 8) % 3;
+  const panelW = Math.floor((2 * tileSize - 14) / 2);
+  for (let m = 0; m < 2; m += 1) {
+    const mx = px + 6 + m * (panelW + 4);
+    const my = py + 8;
+    for (let lineIdx = 0; lineIdx < 3; lineIdx += 1) {
+      const segLen = 5 + ((lineIdx + scrollOffset + m) % 3) * 4;
+      ctx.fillStyle =
+        isWaiting
+          ? theme.accentWarning
+          : m === 0 && lineIdx === 1
+            ? '#38BDF8'
+            : theme.monitorActive;
+      ctx.globalAlpha = 0.72;
+      ctx.fillRect(mx + 2, my + lineIdx * 2, Math.min(panelW - 4, segLen), 1.2);
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Renders animated studio details at 30 FPS: wall Sprint Kanban board, blinking QA racks,
+ * Security SOC waveform, chai kettle steam, desk mugs, and arcade equalizer display.
+ */
+export function drawLiveStudioEnvironment(
+  ctx: CanvasRenderingContext2D,
+  simClockSec: number,
+  tileSize: number,
+  theme: StudioThemePalette,
+  tasks: readonly BoardTask[],
+  deskMugCoords: ReadonlyArray<{ x: number; y: number }>,
+): void {
+  const ts = tileSize;
+  ctx.save();
+
+  // 1. North-Wall Live Sprint Kanban Whiteboard over Engineering Corridor (cols 12..19, top wall)
+  const wbX = 12 * ts;
+  const wbY = 3;
+  const wbW = 8 * ts;
+  const wbH = 26;
+  ctx.fillStyle = '#0E1118';
+  drawRoundedRect(ctx, wbX, wbY, wbW, wbH, 4);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+  ctx.lineWidth = 0.9;
+  ctx.stroke();
+
+  const laneSpecs = [
+    { label: 'TODO', cols: ['backlog', 'todo'] as const, color: '#71717A' },
+    { label: 'LIVE', cols: ['in_progress'] as const, color: theme.accentPrimary },
+    { label: 'REV', cols: ['review', 'blocked'] as const, color: theme.accentWarning },
+    { label: 'DONE', cols: ['done'] as const, color: theme.accentSuccess },
+  ];
+  const laneW = Math.floor((wbW - 14) / laneSpecs.length);
+  for (let i = 0; i < laneSpecs.length; i += 1) {
+    const lane = laneSpecs[i]!;
+    const lx = wbX + 5 + i * (laneW + 1.5);
+    const count = tasks.filter((t) => (lane.cols as readonly string[]).includes(t.column)).length;
+    ctx.fillStyle = '#161923';
+    drawRoundedRect(ctx, lx, wbY + 3, laneW - 2, wbH - 6, 2);
+    ctx.fill();
+    ctx.fillStyle = lane.color;
+    ctx.fillRect(lx + 2, wbY + 4.5, laneW - 6, 1.8);
+
+    const cardPips = Math.min(5, count);
+    for (let c = 0; c < cardPips; c += 1) {
+      ctx.fillStyle = lane.color;
+      ctx.globalAlpha = 0.82;
+      ctx.fillRect(lx + 3 + (c % 3) * 14, wbY + 9 + Math.floor(c / 3) * 5, 11, 3.5);
+    }
+    ctx.globalAlpha = 1;
+    ctx.font = '700 6.5px ui-monospace, monospace';
+    ctx.fillStyle = '#D4D4D8';
+    ctx.fillText(`${lane.label}:${count}`, lx + 3, wbY + wbH - 5);
+  }
+
+  // 2. Blinking QA Server Rack LEDs (row 2, cols 24..27)
+  for (let unit = 0; unit < 4; unit += 1) {
+    const ux = (24 + unit) * ts + 6;
+    const phase = Math.floor(simClockSec * 3.5 + unit * 1.7) % 3;
+    ctx.fillStyle = phase === 0 ? theme.accentSuccess : phase === 1 ? '#38BDF8' : theme.accentWarning;
+    ctx.globalAlpha = 0.85;
+    ctx.fillRect(ux + 15, 2 * ts + 10, 3, 2.5);
+  }
+  ctx.globalAlpha = 1;
+
+  // 3. Security & Review SOC Oscilloscope Bar Matrix (row 13, cols 23..25)
+  for (let bar = 0; bar < 9; bar += 1) {
+    const bx = 23 * ts + 12 + bar * 7.5;
+    const h = 2 + Math.abs(Math.sin(simClockSec * 2.8 + bar * 0.9)) * 6;
+    ctx.fillStyle = bar % 3 === 1 ? theme.accentWarning : theme.accentSuccess;
+    ctx.globalAlpha = 0.72;
+    ctx.fillRect(bx, 13 * ts + 22 - h, 4, h);
+  }
+  ctx.globalAlpha = 1;
+
+  // 4. Arcade Cabinet Animated Retro Graph (col 8, row 13)
+  for (let b = 0; b < 4; b += 1) {
+    const bh = 2 + Math.abs(Math.sin(simClockSec * 4.1 + b * 1.3)) * 5;
+    ctx.fillStyle = b % 2 === 0 ? '#38BDF8' : '#10B981';
+    ctx.fillRect(8 * ts + 10 + b * 3.2, 13 * ts + 26 - bh, 2.2, bh);
+  }
+
+  // 5. Gentle Steam Wisps Rising Above Brass Chai Kettle (col 2, row 12)
+  for (let s = 0; s < 3; s += 1) {
+    const cycle = (simClockSec * 0.7 + s * 0.33) % 1;
+    const sx = 2 * ts + 20 + Math.sin(simClockSec * 2 + s * 2.1) * 2.5;
+    const sy = 12 * ts + 11 - cycle * 11;
+    ctx.fillStyle = `rgba(244, 244, 245, ${(1 - cycle) * 0.36})`;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 1.4 + cycle * 1.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 6. Ceramic Chai Mugs Parked at Owner Desks
+  for (const deskPos of deskMugCoords) {
+    ctx.fillStyle = '#D97706';
+    drawRoundedRect(ctx, deskPos.x + 11, deskPos.y - 10, 4.5, 5, 1);
+    ctx.fill();
+    ctx.fillStyle = '#FDE68A';
+    ctx.fillRect(deskPos.x + 12, deskPos.y - 9.5, 2.5, 1.5);
+  }
+
   ctx.restore();
 }
 
@@ -542,6 +671,7 @@ export function drawProceduralAvatar(
     hasChaiMug?: boolean;
     cheerRemainingSec?: number;
     quipText?: string | null;
+    eventBubbleText?: string | null;
     toolBadge: ToolBadgeKind | null;
     activeToolLabel?: string | null;
     theme: StudioThemePalette;
@@ -582,9 +712,21 @@ export function drawProceduralAvatar(
   ctx.ellipse(cx, cy + 11, 9.5, 4.2, 0, 0, Math.PI * 2);
   ctx.fill();
 
+  // Seated typing lean + shoe stride dots while walking
+  const typeLeanY = opts.pose === 'type' ? -1.1 : 0;
+  const walkY = y + typeLeanY;
+  if (opts.pose === 'walk') {
+    const stride = Math.sin(opts.animPhase * 12) * 3.2;
+    ctx.fillStyle = '#09090B';
+    ctx.beginPath();
+    ctx.arc(cx - 3.5, y + 11 + stride * 0.4, 1.8, 0, Math.PI * 2);
+    ctx.arc(cx + 3.5, y + 11 - stride * 0.4, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
   // Shoulders / outfit silhouette with clean dark stroke
   ctx.fillStyle = avatar.accentColor;
-  drawRoundedRect(ctx, cx - 8.5, y + 0.5, 17, 10.5, 4.5);
+  drawRoundedRect(ctx, cx - 8.5, walkY + 0.5, 17, 10.5, 4.5);
   ctx.fill();
   ctx.strokeStyle = 'rgba(0,0,0,0.5)';
   ctx.lineWidth = 0.8;
@@ -592,22 +734,22 @@ export function drawProceduralAvatar(
 
   if (avatar.outfitStyle === 'blazer' || avatar.outfitStyle === 'turtleneck') {
     ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
-    ctx.fillRect(cx - 2.8, y + 1, 5.6, 4.2);
+    ctx.fillRect(cx - 2.8, walkY + 1, 5.6, 4.2);
   }
 
   // Animated typing hands
   if (opts.pose === 'type') {
     ctx.fillStyle = avatar.skinTone;
     ctx.beginPath();
-    ctx.arc(cx - 6, y + 5 + typingPulse, 2.1, 0, Math.PI * 2);
-    ctx.arc(cx + 6, y + 5 - typingPulse, 2.1, 0, Math.PI * 2);
+    ctx.arc(cx - 6, walkY + 5 + typingPulse, 2.1, 0, Math.PI * 2);
+    ctx.arc(cx + 6, walkY + 5 - typingPulse, 2.1, 0, Math.PI * 2);
     ctx.fill();
   }
 
   // Head
   ctx.fillStyle = avatar.skinTone;
   ctx.beginPath();
-  ctx.arc(cx, y - 5, 6.8, 0, Math.PI * 2);
+  ctx.arc(cx, walkY - 5, 6.8, 0, Math.PI * 2);
   ctx.fill();
   ctx.strokeStyle = 'rgba(0,0,0,0.45)';
   ctx.lineWidth = 0.7;
@@ -616,34 +758,40 @@ export function drawProceduralAvatar(
   // Hair styles
   ctx.fillStyle = avatar.hairColor;
   ctx.beginPath();
-  ctx.arc(cx, y - 6.6, 7.0, Math.PI, Math.PI * 2);
+  ctx.arc(cx, walkY - 6.6, 7.0, Math.PI, Math.PI * 2);
   ctx.fill();
   if (avatar.hairStyle === 'bun') {
     ctx.beginPath();
-    ctx.arc(cx, y - 13, 3.1, 0, Math.PI * 2);
+    ctx.arc(cx, walkY - 13, 3.1, 0, Math.PI * 2);
     ctx.fill();
   } else if (avatar.hairStyle === 'bob') {
-    ctx.fillRect(cx - 6.8, y - 7, 2.2, 6.4);
-    ctx.fillRect(cx + 4.6, y - 7, 2.2, 6.4);
+    ctx.fillRect(cx - 6.8, walkY - 7, 2.2, 6.4);
+    ctx.fillRect(cx + 4.6, walkY - 7, 2.2, 6.4);
   } else if (avatar.hairStyle === 'curly') {
     ctx.beginPath();
-    ctx.arc(cx - 5, y - 9, 2.5, 0, Math.PI * 2);
-    ctx.arc(cx + 5, y - 9, 2.5, 0, Math.PI * 2);
+    ctx.arc(cx - 5, walkY - 9, 2.5, 0, Math.PI * 2);
+    ctx.arc(cx + 5, walkY - 9, 2.5, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  // Eyes oriented by facing
+  // Natural blinking eyes oriented by facing
   if (opts.facing !== 'N') {
     const eyeDx = opts.facing === 'E' ? 1.5 : opts.facing === 'W' ? -1.5 : 0;
+    const isBlink = Math.sin(opts.animPhase * 1.9 + cx * 0.05) > 0.965;
     ctx.fillStyle = '#0A0A0A';
-    ctx.fillRect(cx - 2.6 + eyeDx, y - 5, 1.5, 1.8);
-    ctx.fillRect(cx + 1.1 + eyeDx, y - 5, 1.5, 1.8);
+    if (isBlink) {
+      ctx.fillRect(cx - 2.6 + eyeDx, walkY - 4.3, 1.6, 0.7);
+      ctx.fillRect(cx + 1.1 + eyeDx, walkY - 4.3, 1.6, 0.7);
+    } else {
+      ctx.fillRect(cx - 2.6 + eyeDx, walkY - 5, 1.5, 1.8);
+      ctx.fillRect(cx + 1.1 + eyeDx, walkY - 5, 1.5, 1.8);
+    }
 
     if (avatar.accessory === 'glasses') {
       ctx.strokeStyle = '#E4E4E7';
       ctx.lineWidth = 0.9;
-      ctx.strokeRect(cx - 4.2 + eyeDx, y - 6.3, 3.6, 3.1);
-      ctx.strokeRect(cx + 0.6 + eyeDx, y - 6.3, 3.6, 3.1);
+      ctx.strokeRect(cx - 4.2 + eyeDx, walkY - 6.3, 3.6, 3.1);
+      ctx.strokeRect(cx + 0.6 + eyeDx, walkY - 6.3, 3.6, 3.1);
     }
   }
 
@@ -651,11 +799,11 @@ export function drawProceduralAvatar(
     ctx.strokeStyle = '#94A3B8';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.arc(cx, y - 5.5, 7.5, Math.PI, 0);
+    ctx.arc(cx, walkY - 5.5, 7.5, Math.PI, 0);
     ctx.stroke();
   } else if ((avatar.accessory === 'chai_mug' || opts.hasChaiMug) && opts.pose !== 'type') {
     ctx.fillStyle = '#D97706';
-    drawRoundedRect(ctx, cx + 6, y + 3.5, 4, 4.5, 1);
+    drawRoundedRect(ctx, cx + 6, walkY + 3.5, 4, 4.5, 1);
     ctx.fill();
   }
 
@@ -688,7 +836,7 @@ export function drawProceduralAvatar(
   ctx.fillStyle = opts.selected ? '#09090B' : '#F4F4F5';
   ctx.fillText(firstName, cx + 3, y + 22.5);
 
-  // Floating HUD capsule above avatar (live tool label, compact, wait gate, or ambient quip)
+  // Floating HUD capsule above avatar (live tool label, compact, wait gate, event speech, or ambient quip)
   const pillLabel =
     opts.lifecycleState === 'compacting'
       ? 'COMPACTING'
@@ -696,7 +844,7 @@ export function drawProceduralAvatar(
         ? opts.activeToolLabel
         : opts.toolBadge
           ? opts.toolBadge.toUpperCase()
-          : opts.quipText ?? null;
+          : opts.eventBubbleText ?? opts.quipText ?? null;
 
   if (pillLabel) {
     const borderCol =
@@ -704,7 +852,7 @@ export function drawProceduralAvatar(
         ? '#38BDF8'
         : opts.toolBadge === 'shield' || opts.lifecycleState === 'waiting_approval'
           ? opts.theme.accentWarning
-          : opts.toolBadge === 'mail'
+          : opts.toolBadge === 'mail' || opts.eventBubbleText
             ? opts.theme.accentPrimary
             : opts.toolBadge === 'terminal'
               ? '#38BDF8'
@@ -712,20 +860,52 @@ export function drawProceduralAvatar(
                 ? '#A855F7'
                 : opts.toolBadge
                   ? opts.theme.accentSuccess
-                  : 'rgba(255, 255, 255, 0.18)';
+                  : 'rgba(255, 255, 255, 0.22)';
 
     ctx.font = '600 8px ui-monospace, monospace';
-    const pw = Math.min(130, ctx.measureText(pillLabel).width + 14);
-    ctx.fillStyle = 'rgba(13, 14, 19, 0.94)';
+    const pw = Math.min(138, ctx.measureText(pillLabel).width + 14);
+    ctx.fillStyle = 'rgba(13, 14, 19, 0.95)';
     ctx.strokeStyle = borderCol;
     ctx.lineWidth = 1;
-    drawRoundedRect(ctx, cx - pw / 2, y - 28, pw, 13, 6);
+    drawRoundedRect(ctx, cx - pw / 2, walkY - 29, pw, 13.5, 6);
     ctx.fill();
     ctx.stroke();
-    ctx.fillStyle = opts.toolBadge || opts.lifecycleState === 'compacting' ? '#F4F4F5' : '#D4D4D8';
-    ctx.fillText(pillLabel, cx, y - 19);
+
+    // Minimal pointer notch tying capsule cleanly to avatar
+    ctx.fillStyle = 'rgba(13, 14, 19, 0.95)';
+    ctx.beginPath();
+    ctx.moveTo(cx - 2.5, walkY - 15.8);
+    ctx.lineTo(cx, walkY - 12.8);
+    ctx.lineTo(cx + 2.5, walkY - 15.8);
+    ctx.fill();
+
+    ctx.fillStyle = opts.toolBadge || opts.lifecycleState === 'compacting' || opts.eventBubbleText ? '#F4F4F5' : '#D4D4D8';
+    ctx.fillText(pillLabel, cx, walkY - 19.5);
   }
 
+  ctx.restore();
+}
+
+/** Renders a dashed curved trajectory connecting sender and recipient desks during mail flight. */
+export function drawCourierTrajectory(
+  ctx: CanvasRenderingContext2D,
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  color: string,
+): void {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.globalAlpha = 0.34;
+  ctx.lineWidth = 1.1;
+  ctx.setLineDash([4, 4]);
+  const midX = (fromX + toX) / 2;
+  const midY = Math.min(fromY, toY) - 42;
+  ctx.beginPath();
+  ctx.moveTo(fromX, fromY - 16);
+  ctx.quadraticCurveTo(midX, midY, toX, toY - 16);
+  ctx.stroke();
   ctx.restore();
 }
 
@@ -748,13 +928,14 @@ export function drawEnvelopeArrivalBurst(
   ctx.restore();
 }
 
-/** Renders a flying parabolic task-folder envelope along an arc. */
+/** Renders a flying parabolic task-folder envelope along an arc with optional task tag. */
 export function drawFlyingTaskFolder(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   color: string,
   alpha: number,
+  label?: string,
 ): void {
   ctx.save();
   ctx.globalAlpha = alpha;
@@ -768,5 +949,16 @@ export function drawFlyingTaskFolder(
   ctx.lineTo(x, y + 1);
   ctx.lineTo(x + 7, y - 3);
   ctx.stroke();
+
+  if (label) {
+    ctx.font = '600 7.5px ui-monospace, monospace';
+    const tw = ctx.measureText(label).width + 8;
+    ctx.fillStyle = 'rgba(9, 10, 14, 0.9)';
+    drawRoundedRect(ctx, x - tw / 2, y - 18, tw, 11, 3);
+    ctx.fill();
+    ctx.fillStyle = '#F4F4F5';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, x, y - 10);
+  }
   ctx.restore();
 }

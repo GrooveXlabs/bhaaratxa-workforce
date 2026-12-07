@@ -169,6 +169,15 @@ describe('Phase 4 A* Binary-Heap Pathfinding & Procedural Virtual Office Studio'
     expect(world.agents.get('kabir')?.toolBadge).toBe('edit');
 
     applyActivityEventToSimulation(world, {
+      type: 'agent.thought',
+      ts: '2026-11-25T10:01:02Z',
+      agentId: 'arjun',
+      text: 'planning sprint',
+      streaming: false,
+    });
+    expect(world.agents.get('arjun')?.eventBubbleText).toBe('planning sprint');
+
+    applyActivityEventToSimulation(world, {
       type: 'mail.sent',
       ts: '2026-11-25T10:01:05Z',
       fromAgentId: 'arjun',
@@ -177,6 +186,7 @@ describe('Phase 4 A* Binary-Heap Pathfinding & Procedural Virtual Office Studio'
       speechAct: 'assign',
     });
     expect(world.envelopes).toHaveLength(1);
+    expect(world.envelopes[0]?.label).toBe('BW-101');
 
     const midEnv = { ...world.envelopes[0]!, elapsedSec: world.envelopes[0]!.durationSec * 0.5 };
     const midPos = evaluateEnvelopePosition(midEnv);

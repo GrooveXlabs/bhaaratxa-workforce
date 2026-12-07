@@ -78,7 +78,7 @@ describe('Phase 2 Pure-ESM @noble/ed25519 Licensing Gate', () => {
     const publicKeyB64 = bytesToBase64(publicKey);
     const nowMs = Date.parse('2026-11-25T12:00:00.000Z');
 
-    // Missing / null
+    // Missing / null still grants full unlocked open-source capabilities
     const noneRes = await verifyLicenseEnvelope(null, { publicKeyB64, nowMs });
     expect(noneRes).toEqual({
       valid: false,
@@ -86,15 +86,18 @@ describe('Phase 2 Pure-ESM @noble/ed25519 Licensing Gate', () => {
       capabilities: TIER_MATRIX.starter,
       reason: 'none',
     });
+    expect(noneRes.capabilities.otlpTelemetryExport).toBe(true);
+    expect(noneRes.capabilities.customRolePacks).toBe(true);
 
-    // Tampered tier claim without re-signing
+    // Tampered tier claim without re-signing fails signature validation cleanly
     const validStarter = await issueSignedTestEnvelope(secretKey, { tier: 'starter' });
     const tampered = { ...validStarter, tier: 'pro' };
     const tamperedRes = await verifyLicenseEnvelope(tampered, { publicKeyB64, nowMs });
     expect(tamperedRes.valid).toBe(false);
     expect(tamperedRes.tier).toBe('starter');
     expect(tamperedRes.reason).toBe('invalid_signature');
-    expect(tamperedRes.capabilities.otlpTelemetryExport).toBe(false);
+    expect(tamperedRes.capabilities.commercialSupportSla).toBe(false);
+    expect(tamperedRes.capabilities.otlpTelemetryExport).toBe(true);
 
     // Signed by wrong private key
     const validPro = await issueSignedTestEnvelope(secretKey, { tier: 'pro' });

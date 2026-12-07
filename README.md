@@ -5,11 +5,11 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 # Bhaaratxa Workforce
 
-> Open-Core Autonomous Multi-Agent Engineering Studio & Terminal CLI (`bw`) - orchestrating AI engineers inside isolated Git worktrees with zero token markup, OS-gated execution consent, and local credential custody.
+> 100% Free & Open-Source Autonomous Multi-Agent Engineering Studio & Terminal CLI (`bw`) - orchestrating AI engineers inside isolated Git worktrees with zero token markup, OS-gated execution consent, and local credential custody.
 
-Bhaaratxa Workforce coordinates autonomous AI software engineers (**Arjun**, **Priya**, **Kabir**, **Ananya**, **Vikram**) inside isolated per-task Git branches (`bw/<taskId>-<role>`) stacked onto clean sprint branches (`bw/sprint/<sprintId>`), backed by a deterministic filesystem/Git coordination bus (`.bhaaratxa/`), tri-engine runtime support, human-in-the-loop approvals, OTLP span telemetry, and a procedural PixiJS v8 virtual studio.
+Bhaaratxa Workforce coordinates autonomous AI software engineers (**Arjun**, **Priya**, **Kabir**, **Ananya**, **Vikram**) inside isolated per-task Git branches (`bw/<taskId>-<role>`) stacked onto clean sprint branches (`bw/sprint/<sprintId>`), backed by a deterministic filesystem/Git coordination bus (`.bhaaratxa/`), tri-engine runtime support, human-in-the-loop approvals, loopback OTLP telemetry, and an interactive PixiJS v8 virtual engineering studio.
 
-**Product & Downloads:** [bhaaratxa.com/workforce](https://www.bhaaratxa.com/workforce) &middot; **Docs & CLI Reference:** [bhaaratxa.com/workforce/docs](https://www.bhaaratxa.com/workforce/docs) &middot; **Latest Release:** [v0.3.0 Preview](https://github.com/GrooveXlabs/bhaaratxa-workforce/releases/tag/v0.3.0)
+**Product & Downloads:** [bhaaratxa.com/workforce](https://www.bhaaratxa.com/workforce) &middot; **Docs & CLI Reference:** [bhaaratxa.com/workforce/docs](https://www.bhaaratxa.com/workforce/docs) &middot; **Latest Release:** [v0.3.1](https://github.com/GrooveXlabs/bhaaratxa-workforce/releases/tag/v0.3.1)
 
 ---
 
@@ -107,7 +107,7 @@ npm run demo
 # 5. Build Electron Main + Sandboxed Preload + Renderer & CLI bundles
 npm run build
 
-# 6. Open-Core manifest & secret leak audit
+# 6. Clean-room manifest & secret leak audit
 npm run audit:ci
 
 # 7. Package Windows x64 NSIS installer into release/
@@ -116,18 +116,16 @@ npm run dist:win
 
 ---
 
-## Release & Licensing Operations
+## Release Operations & Code Signing Policy
 
-### Windows Installer Releases & Authenticode Signing
+### Windows Installer Releases & Authenticode Verification
 
-Tagging a semantic version on `main` triggers [release.yml](.github/workflows/release.yml) to verify all gates, package the Windows x64 NSIS installer, generate `SHA256SUMS.txt` and CycloneDX `sbom.cdx.json`, and publish the GitHub Release (marked `prerelease: true` whenever unsigned):
+Tagging a semantic version on `main` triggers [release.yml](.github/workflows/release.yml) to verify all gates, package the Windows x64 NSIS installer, generate `SHA256SUMS.txt` and CycloneDX `sbom.cdx.json`, attach GitHub SLSA build provenance attestations, and publish the GitHub Release (marked `prerelease: true` whenever unsigned):
 
 ```powershell
-git tag -a v0.3.0 -m "Release v0.3.0"
-git push origin main v0.3.0
+git tag -a v0.3.1 -m "Release v0.3.1"
+git push origin main v0.3.1
 ```
-
-Configure `WIN_CSC_LINK` + `WIN_CSC_KEY_PASSWORD` (base64 `.pfx`) or Azure Trusted Signing secrets (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT_NAME`, `AZURE_SIGNING_CERT_PROFILE`, `AZURE_SIGNING_PUBLISHER_NAME`) in **Repository Settings -> Secrets and variables -> Actions** for SmartScreen-verified signed stable builds before linking `bhaaratxa.com` public CTA traffic.
 
 #### Verify Release Downloads & Terminal `bw` Registration
 
@@ -135,7 +133,7 @@ Configure `WIN_CSC_LINK` + `WIN_CSC_KEY_PASSWORD` (base64 `.pfx`) or Azure Trust
 # 1. Verify installer SHA-256 integrity against published SHA256SUMS.txt
 Get-FileHash -Algorithm SHA256 .\Bhaaratxa-Workforce-Setup-0.3.1.exe
 
-# 2. Verify Windows Authenticode publisher signature (signed stable releases)
+# 2. Verify Windows Authenticode publisher signature (signed releases)
 signtool verify /pa /v .\Bhaaratxa-Workforce-Setup-0.3.1.exe
 
 # 3. Verify SLSA GitHub build provenance attestation
@@ -144,20 +142,14 @@ gh attestation verify .\Bhaaratxa-Workforce-Setup-0.3.1.exe --repo GrooveXlabs/b
 
 Packaged Windows builds include `resources/cli/index.js` and `resources/bin/bw.cmd` (using `ELECTRON_RUN_AS_NODE=1` so no external Node.js installation is required). In Desktop **API Keys & Settings -> Runtime & Safety**, click **Add bw to User PATH** to register `bw` cleanly via Windows `.NET` User PATH APIs without NSIS string-length truncation. Unsigned preview updates require enabling **Include Opt-In Pre-release Channels** in **Diagnostics & Updates**.
 
-### Offline License Minting (`scripts/mint-license.ts`)
+### Code Signing & Privacy Policy
 
-```powershell
-# Reads Ed25519 private key from BHAARATXA_SIGNING_KEY_B64 or external --key-file (strictly outside repo)
-npx tsx --tsconfig tsconfig.node.json scripts/mint-license.ts `
-  --tier pro `
-  --email customer@company.com `
-  --days 365 `
-  --key-file "$env:USERPROFILE\.bhaaratxa-signing\ed25519-prod-v1.private.b64"
-```
+- **Source Provenance & Maintainers:** Official binaries are built exclusively from public source on `main` via GitHub Actions ([release.yml](.github/workflows/release.yml)). All maintainers use hardware/TOTP MFA on GitHub; pull requests and release approvals require maintainer review (`GrooveXlabs/bhaaratxa-workforce`).
+- **Zero Telemetry Guarantee:** This application contains zero advertising trackers, analytics beacons, or phone-home telemetry. Outbound network requests occur strictly when explicitly initiated by the operator (e.g., sending prompts to configured BYOK AI providers, loopback Ollama, or user-requested GitHub update checks).
 
 ---
 
-## License & Ownership
+## License
 
-Open-Core licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)). The Apache-2.0 core imposes zero artificial cap on local concurrent agents.  
-Copyright © 2026 Bhaaratxa Technologies Private Limited. Commercial Pro and Agency Ed25519 license envelopes strictly unlock commercial capabilities (`otlpTelemetryExport`, `customRolePacks`, `commercialSupportSla`) under separate commercial terms.
+100% Free and Open Source under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)). All features — including unlimited local concurrent agents, loopback OTLP telemetry export, custom role templates, isolated Git worktrees, and the standalone `bw` CLI — are unlocked with zero commercial license gates or paywalls.  
+Copyright © 2026 Bhaaratxa Technologies Private Limited.

@@ -6,6 +6,6 @@ contact_links:
   - name: Documentation & Error Reference
     url: https://www.bhaaratxa.com/workforce/docs/
     about: Check CLI commands, security controls, and BW_* error remediation guides first.
-  - name: Enterprise Licensing & EULA
-    url: https://www.bhaaratxa.com/eula/
-    about: Review Apache-2.0 vs commercial licensing boundaries and enterprise SLA contacts.
+  - name: Open-Source License & Security Posture
+    url: https://github.com/GrooveXlabs/bhaaratxa-workforce/blob/main/LICENSE
+    about: Apache-2.0 100% Free & Open Source software notice and privacy disclosure.

@@ -57,6 +57,8 @@ export interface SimAgentEntity {
   cheerRemainingSec: number;
   quipText: string | null;
   quipCooldownSec: number;
+  eventBubbleText: string | null;
+  eventBubbleSec: number;
 }
 
 export interface FlyingEnvelopeEntity {
@@ -66,6 +68,15 @@ export interface FlyingEnvelopeEntity {
   elapsedSec: number;
   durationSec: number;
   color: string;
+  label?: string;
+}
+
+export interface StudioSnapshotMetrics {
+  readonly total: number;
+  readonly working: number;
+  readonly lounge: number;
+  readonly waitingGate: number;
+  readonly inFlightMail: number;
 }
 
 export interface ArrivalBurstEffect {
@@ -227,6 +238,8 @@ export function syncRosterToSimulation(
       cheerRemainingSec: 0,
       quipText: null,
       quipCooldownSec: 0,
+      eventBubbleText: null,
+      eventBubbleSec: 0,
     });
   }
 }
@@ -252,6 +265,10 @@ export function applyActivityEventToSimulation(
         }
         entity.idlePhase = 'at_desk';
         entity.idleTimerSec = 0;
+        if (event.state === 'spawning') {
+          entity.eventBubbleText = 'booting worktree';
+          entity.eventBubbleSec = 2.4;
+        }
         for (const m of world.mugs) {
           if (m.ownerAgentId === entity.agentId) m.location = 'desk';
         }
@@ -270,6 +287,8 @@ export function applyActivityEventToSimulation(
           world.simClockSec - entity.busyStartSimSec >= CHEER_MIN_BUSY_SEC
         ) {
           entity.cheerRemainingSec = 3.2;
+          entity.eventBubbleText = 'sprint shipped!';
+          entity.eventBubbleSec = 3.2;
           spawnCheerParticles(world, entity.posPx.x, entity.posPx.y);
         }
         entity.busyStartSimSec = null;
@@ -283,10 +302,42 @@ export function applyActivityEventToSimulation(
       return;
     }
 
+    case 'agent.thought': {
+      const entity = world.agents.get(event.agentId);
+      if (!entity || event.streaming) return;
+      const snippet = event.text.replace(/\s+/g, ' ').trim();
+      if (snippet.length > 0 && !entity.toolBadge) {
+        entity.eventBubbleText = snippet.length > 22 ? `${snippet.slice(0, 21)}…` : snippet;
+        entity.eventBubbleSec = 2.6;
+      }
+      return;
+    }
+
+    case 'permission.requested': {
+      const entity = world.agents.get(event.agentId);
+      if (!entity) return;
+      entity.toolBadge = 'shield';
+      entity.activeToolLabel = 'awaiting gate';
+      entity.eventBubbleText = `gate: ${event.action}`.slice(0, 22);
+      entity.eventBubbleSec = 4.0;
+      return;
+    }
+
+    case 'permission.resolved': {
+      const entity = world.agents.get(event.agentId);
+      if (!entity) return;
+      entity.eventBubbleText = event.decision === 'reject' ? 'gate denied' : 'gate approved ✓';
+      entity.eventBubbleSec = 2.4;
+      return;
+    }
+
     case 'swarm.handoff': {
       const fromEnt = world.agents.get(event.fromAgentId);
       const toEnt = world.agents.get(event.toAgentId);
       if (fromEnt && toEnt) {
+        const targetFirst = toEnt.displayName.split(' ')[0] ?? toEnt.agentId;
+        fromEnt.eventBubbleText = `handoff → ${targetFirst}`.slice(0, 22);
+        fromEnt.eventBubbleSec = 2.6;
         world.envelopeSeq += 1;
         world.envelopes.push({
           id: `env_${world.envelopeSeq}`,
@@ -295,6 +346,7 @@ export function applyActivityEventToSimulation(
           elapsedSec: 0,
           durationSec: 1.0,
           color: '#38BDF8',
+          label: 'handoff',
         });
       }
       return;
@@ -316,6 +368,8 @@ export function applyActivityEventToSimulation(
       if (!entity) return;
       entity.toolBadge = null;
       entity.activeToolLabel = null;
+      entity.eventBubbleText = event.ok ? `${event.toolName} ✓`.slice(0, 22) : `${event.toolName} !`.slice(0, 22);
+      entity.eventBubbleSec = 2.0;
       return;
     }
 
@@ -334,6 +388,9 @@ export function applyActivityEventToSimulation(
       const fromEnt = world.agents.get(event.fromAgentId);
       const toEnt = world.agents.get(event.toAgentId);
       if (!fromEnt || !toEnt) return;
+      const targetFirst = toEnt.displayName.split(' ')[0] ?? toEnt.agentId;
+      fromEnt.eventBubbleText = `@${targetFirst} ${event.speechAct}`.slice(0, 22);
+      fromEnt.eventBubbleSec = 2.6;
       const fromPx = { ...fromEnt.posPx };
       const toPx = { ...toEnt.posPx };
       const dist = Math.hypot(toPx.x - fromPx.x, toPx.y - fromPx.y);
@@ -346,6 +403,7 @@ export function applyActivityEventToSimulation(
         elapsedSec: 0,
         durationSec,
         color: speechActColor(event.speechAct as SpeechAct),
+        label: event.taskId,
       });
       return;
     }
@@ -368,6 +426,12 @@ export function stepOfficeSimulation(world: OfficeSimulationWorld, dtSec: number
     entity.animPhase += clampedDt;
     if (entity.cheerRemainingSec > 0) {
       entity.cheerRemainingSec = Math.max(0, entity.cheerRemainingSec - clampedDt);
+    }
+    if (entity.eventBubbleSec > 0) {
+      entity.eventBubbleSec = Math.max(0, entity.eventBubbleSec - clampedDt);
+      if (entity.eventBubbleSec === 0) {
+        entity.eventBubbleText = null;
+      }
     }
 
     if (entity.waypointsPx.length > 0) {
@@ -467,4 +531,27 @@ export function evaluateEnvelopePosition(env: FlyingEnvelopeEntity): { x: number
   const y = env.fromPx.y - 22 + (env.toPx.y - env.fromPx.y) * ease - arcLift;
   const alpha = t < 0.14 ? t / 0.14 : t > 0.8 ? (1 - t) / 0.2 : 1;
   return { x, y, alpha: Math.max(0, Math.min(1, alpha)) };
+}
+
+/** Computes aggregate floor activity counts for Studio HUD telemetry chips. */
+export function computeStudioSnapshotMetrics(world: OfficeSimulationWorld): StudioSnapshotMetrics {
+  let working = 0;
+  let lounge = 0;
+  let waitingGate = 0;
+  for (const agent of world.agents.values()) {
+    if (agent.lifecycleState === 'working' || agent.lifecycleState === 'spawning' || agent.lifecycleState === 'compacting') {
+      working += 1;
+    } else if (agent.lifecycleState === 'waiting_approval' || agent.lifecycleState === 'blocked') {
+      waitingGate += 1;
+    } else if (agent.idlePhase === 'break_walk') {
+      lounge += 1;
+    }
+  }
+  return {
+    total: world.agents.size,
+    working,
+    lounge,
+    waitingGate,
+    inFlightMail: world.envelopes.length,
+  };
 }

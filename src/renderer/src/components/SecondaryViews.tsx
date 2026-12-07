@@ -167,7 +167,6 @@ export const SystemPreflightView: React.FC = () => {
     preflight,
     cliPathStatus,
     configuredSecrets,
-    licenseStatus,
     workspaceInfo,
     osConfig,
     updateStatus,
@@ -351,9 +350,9 @@ export const SystemPreflightView: React.FC = () => {
             }}
           >
             <div style={{ minWidth: 0, flex: '1 1 0%' }}>
-              <div style={{ fontWeight: 500 }}>OS Encrypted Key Vault (safeStorage) &amp; Open-Core Edition</div>
+              <div style={{ fontWeight: 500 }}>OS Encrypted Key Vault (safeStorage) &amp; Apache-2.0 Open Source</div>
               <div style={{ fontSize: 11, fontFamily: 'var(--bw-font-mono)', color: 'var(--bw-text-muted)', marginTop: 2, overflowWrap: 'anywhere' }}>
-                {configuredSecrets.length} provider key(s) saved · Tier {licenseStatus.tier.toUpperCase()} · OS Consent {osConfig?.executionConsentAccepted ? 'YES' : 'NO'} · Session {totalSessionWorkTokens.toLocaleString()} tok (${totalSessionUsd.toFixed(4)})
+                {configuredSecrets.length} provider key(s) saved · All Features Unlocked · OS Consent {osConfig?.executionConsentAccepted ? 'YES' : 'NO'} · Session {totalSessionWorkTokens.toLocaleString()} tok (${totalSessionUsd.toFixed(4)})
               </div>
             </div>
             <span className="bw-badge" style={{ flexShrink: 0, whiteSpace: 'nowrap', color: preflight?.safeStorageAvailable ? '#34D399' : '#FCD34D' }}>
