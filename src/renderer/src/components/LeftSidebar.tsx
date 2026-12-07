@@ -108,7 +108,7 @@ export const LeftSidebar: React.FC = () => {
                 Bhaaratxa
               </div>
               <div style={{ fontSize: 10, fontFamily: 'var(--bw-font-mono)', color: 'var(--bw-text-muted)' }}>
-                v0.3.1 · APACHE-2.0 OSS
+                v0.3.2 · APACHE-2.0 OSS
               </div>
             </div>
           </div>

@@ -8,6 +8,13 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 All notable changes to Bhaaratxa Workforce are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.2] - 2026-12-07
+
+### Changed
+
+- **100% Free & Open Source (Apache-2.0):** Unlocked all Workforce capabilities (`otlpTelemetryExport`, `customRolePacks`, uncapped concurrent local agents, isolated Git worktrees, DPAPI KeyVault, and `bw` CLI) without license-key gates across `src/shared/licensing.ts`, `SettingsVaultModal`, `LeftSidebar`, and documentation.
+- **PixiJS Studio & Telemetry Polish:** Added live inter-agent speech bubbles (`handoff`, `@target`, tool completion/error badges), envelope task labels, and `computeStudioSnapshotMetrics` HUD counters in `OfficeCanvas.tsx`, `proceduralArt.ts`, `entities.ts`, and `App.tsx`, with regression coverage across `test/licensing.test.ts`, `test/pathfinding.test.ts`, and `test/v03RuntimeAndSprint.test.ts`.
+
 ## [0.3.1] - 2026-12-06
 
 ### Fixed

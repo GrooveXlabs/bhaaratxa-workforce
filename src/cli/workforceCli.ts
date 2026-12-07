@@ -293,7 +293,7 @@ const COMMAND_HELP_TEXT: Record<string, string> = {
   ].join('\n'),
 };
 
-export function formatCliHelp(version = '0.3.1', subcommand?: string): string {
+export function formatCliHelp(version = '0.3.2', subcommand?: string): string {
   if (subcommand && COMMAND_HELP_TEXT[subcommand]) {
     return `${COMMAND_HELP_TEXT[subcommand]}\n`;
   }
@@ -1788,7 +1788,7 @@ export async function runWorkforceCli(
     wantsJson = getBoolFlag(flags, 'json');
 
     if (getBoolFlag(flags, 'version')) {
-      io.stdout(`bhaaratxa-workforce v${overrides.version ?? '0.3.1'}\n`);
+      io.stdout(`bhaaratxa-workforce v${overrides.version ?? '0.3.2'}\n`);
       return 0;
     }
 

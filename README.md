@@ -9,7 +9,7 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 Bhaaratxa Workforce coordinates autonomous AI software engineers (**Arjun**, **Priya**, **Kabir**, **Ananya**, **Vikram**) inside isolated per-task Git branches (`bw/<taskId>-<role>`) stacked onto clean sprint branches (`bw/sprint/<sprintId>`), backed by a deterministic filesystem/Git coordination bus (`.bhaaratxa/`), tri-engine runtime support, human-in-the-loop approvals, loopback OTLP telemetry, and an interactive PixiJS v8 virtual engineering studio.
 
-**Product & Downloads:** [bhaaratxa.com/workforce](https://www.bhaaratxa.com/workforce) &middot; **Docs & CLI Reference:** [bhaaratxa.com/workforce/docs](https://www.bhaaratxa.com/workforce/docs) &middot; **Latest Release:** [v0.3.1](https://github.com/GrooveXlabs/bhaaratxa-workforce/releases/tag/v0.3.1)
+**Product & Downloads:** [bhaaratxa.com/workforce](https://www.bhaaratxa.com/workforce) &middot; **Docs & CLI Reference:** [bhaaratxa.com/workforce/docs](https://www.bhaaratxa.com/workforce/docs) &middot; **Latest Release:** [v0.3.2](https://github.com/GrooveXlabs/bhaaratxa-workforce/releases/tag/v0.3.2)
 
 ---
 
@@ -77,7 +77,7 @@ In the Desktop app, open **API Keys & Settings** in the bottom-left rail to stor
 ## Documentation
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) - Contributor setup, verification gates, SPDX headers, and security review boundaries.
-- [CHANGELOG.md](CHANGELOG.md) - Release notes (`v0.3.1` & `v0.3.0`).
+- [CHANGELOG.md](CHANGELOG.md) - Release notes (`v0.3.2`, `v0.3.1` & `v0.3.0`).
 - [ARCHITECTURE_MAP.md](ARCHITECTURE_MAP.md) - Subsystems, trust boundaries, and architectural rationale.
 - [TECHNICAL_SOP.md](TECHNICAL_SOP.md) - Toolchain baseline, validation gates, and incident recovery runbook.
 - [SECURITY.md](SECURITY.md) - Vulnerability disclosure policy and security architecture controls.
@@ -123,21 +123,21 @@ npm run dist:win
 Tagging a semantic version on `main` triggers [release.yml](.github/workflows/release.yml) to verify all gates, package the Windows x64 NSIS installer, generate `SHA256SUMS.txt` and CycloneDX `sbom.cdx.json`, attach GitHub SLSA build provenance attestations, and publish the GitHub Release (marked `prerelease: true` whenever unsigned):
 
 ```powershell
-git tag -a v0.3.1 -m "Release v0.3.1"
-git push origin main v0.3.1
+git tag -a v0.3.2 -m "Release v0.3.2"
+git push origin main v0.3.2
 ```
 
 #### Verify Release Downloads & Terminal `bw` Registration
 
 ```powershell
 # 1. Verify installer SHA-256 integrity against published SHA256SUMS.txt
-Get-FileHash -Algorithm SHA256 .\Bhaaratxa-Workforce-Setup-0.3.1.exe
+Get-FileHash -Algorithm SHA256 .\Bhaaratxa-Workforce-Setup-0.3.2.exe
 
 # 2. Verify Windows Authenticode publisher signature (signed releases)
-signtool verify /pa /v .\Bhaaratxa-Workforce-Setup-0.3.1.exe
+signtool verify /pa /v .\Bhaaratxa-Workforce-Setup-0.3.2.exe
 
 # 3. Verify SLSA GitHub build provenance attestation
-gh attestation verify .\Bhaaratxa-Workforce-Setup-0.3.1.exe --repo GrooveXlabs/bhaaratxa-workforce
+gh attestation verify .\Bhaaratxa-Workforce-Setup-0.3.2.exe --repo GrooveXlabs/bhaaratxa-workforce
 ```
 
 Packaged Windows builds include `resources/cli/index.js` and `resources/bin/bw.cmd` (using `ELECTRON_RUN_AS_NODE=1` so no external Node.js installation is required). In Desktop **API Keys & Settings -> Runtime & Safety**, click **Add bw to User PATH** to register `bw` cleanly via Windows `.NET` User PATH APIs without NSIS string-length truncation. Unsigned preview updates require enabling **Include Opt-In Pre-release Channels** in **Diagnostics & Updates**.
